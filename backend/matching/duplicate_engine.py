@@ -5,19 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from rapidfuzz import fuzz
-
 from backend.config import (
     ADDRESS_POSSIBLE_THRESHOLD,
     ADDRESS_STRONG_THRESHOLD,
-    CUSTOMER_SUSPICIOUS_THRESHOLD,
 )
 from backend.matching.address_matcher import AddressMatch, find_address_matches
 from backend.matching.mobile_matcher import MobileMatch, find_mobile_matches
-from backend.matching.normalizer import (
-    normalize_customer_name,
-    normalize_email,
-)
+from backend.matching.normalizer import normalize_email
 
 
 @dataclass
@@ -51,16 +45,15 @@ def run_duplicate_detection(
     strong_threshold: float = ADDRESS_STRONG_THRESHOLD,
     possible_threshold: float = ADDRESS_POSSIBLE_THRESHOLD,
 ) -> DuplicateCheckResult:
-    """Execute priority-based duplicate checks across all existing Excel records.
+    """Execute priority-based duplicate checks across all existing records.
 
     Priority 1: Normalized 10-digit Mobile Number -> hard block if any match exists.
     Priority 2: Normalized Address + Sales Person:
       - Strong match (>=95%) + Same Sales Person -> Address Duplicate (hard block).
       - Strong match (>=95%) + Different Sales Person -> Area Ownership Conflict (manual review, do not silently insert).
-    Smart Clever-Variation Alerting (when Priority 1 & Strong Priority 2 don't trigger):
+    Possible Variation Alerting (when Priority 1 & Strong Priority 2 don't trigger):
       - Possible Address Match (85-94%)
       - Exact E-mail Match
-      - High Customer Name similarity (>=88%) + shared city/locality
     """
     records_list = list(records)
 
@@ -120,7 +113,7 @@ def run_duplicate_detection(
             address_matches=strong_diff_sp + possible_addr,
         )
 
-    # SMART CLEVER-VARIATION CHECKS (Email, Possible 85-94% Address, Customer+City)
+    # POSSIBLE VARIATION CHECKS (85-94% Address Match or Exact E-mail Match)
     suspicious: list[SuspiciousMatch] = []
     seen_keys: set[tuple[str, int]] = set()
 
@@ -140,62 +133,21 @@ def run_duplicate_detection(
             )
 
     norm_email = normalize_email(email)
-    norm_cust = normalize_customer_name(customer)
-    addr_cities = set()
-    if address_matches:
-        pass
-    from backend.matching.address_matcher import extract_address_components
-    from backend.matching.normalizer import normalize_address
-
-    new_comp = extract_address_components(normalize_address(address))
-    addr_cities = new_comp.cities_states
-
-    for rec in records_list:
-        key = (rec["_sheet_name"], rec["_row_number"])
-        # Exact Email match
-        if norm_email:
+    if norm_email:
+        for rec in records_list:
+            key = (rec["_sheet_name"], rec["_row_number"])
             rec_email = rec.get("_norm_email", "")
-            if rec_email and rec_email == norm_email:
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    suspicious.append(
-                        SuspiciousMatch(
-                            sheet_name=rec["_sheet_name"],
-                            row_number=rec["_row_number"],
-                            reason=f"Exact E-mail match ({norm_email})",
-                            confidence=99.0,
-                            record=rec["_display"],
-                        )
+            if rec_email and rec_email == norm_email and key not in seen_keys:
+                seen_keys.add(key)
+                suspicious.append(
+                    SuspiciousMatch(
+                        sheet_name=rec["_sheet_name"],
+                        row_number=rec["_row_number"],
+                        reason=f"Exact E-mail match ({norm_email})",
+                        confidence=99.0,
+                        record=rec["_display"],
                     )
-                continue
-
-        # Customer Name + City/Locality clever-variation match
-        if norm_cust and len(norm_cust) >= 4:
-            rec_cust = rec.get("_norm_customer", "")
-            if not rec_cust:
-                continue
-            name_sim = float(fuzz.token_sort_ratio(norm_cust, rec_cust))
-            if name_sim >= CUSTOMER_SUSPICIOUS_THRESHOLD:
-                rec_comp = rec.get("_addr_components")
-                shared_city = bool(addr_cities and rec_comp and (addr_cities & rec_comp.cities_states))
-                shared_loc = bool(
-                    new_comp.locality_tokens
-                    and rec_comp
-                    and (new_comp.locality_tokens & rec_comp.locality_tokens)
                 )
-                if shared_city or shared_loc or name_sim >= 96.0:
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        where_note = "same city/locality" if (shared_city or shared_loc) else "very high name match"
-                        suspicious.append(
-                            SuspiciousMatch(
-                                sheet_name=rec["_sheet_name"],
-                                row_number=rec["_row_number"],
-                                reason=f"Similar customer name ({round(name_sim, 1)}%, {where_note})",
-                                confidence=round(name_sim, 1),
-                                record=rec["_display"],
-                            )
-                        )
 
     if suspicious:
         suspicious.sort(key=lambda s: (-s.confidence, s.row_number))

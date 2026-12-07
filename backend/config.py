@@ -34,7 +34,6 @@ ALLOWED_EXTENSIONS: tuple[str, ...] = (".xlsx",)
 # Duplicate detection thresholds
 ADDRESS_STRONG_THRESHOLD: float = float(os.getenv("ADDRESS_STRONG_THRESHOLD", "95.0"))
 ADDRESS_POSSIBLE_THRESHOLD: float = float(os.getenv("ADDRESS_POSSIBLE_THRESHOLD", "85.0"))
-CUSTOMER_SUSPICIOUS_THRESHOLD: float = float(os.getenv("CUSTOMER_SUSPICIOUS_THRESHOLD", "88.0"))
 
 # Optional online OpenStreetMap Nominatim geocoding
 NOMINATIM_URL: str = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")

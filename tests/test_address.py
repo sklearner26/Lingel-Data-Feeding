@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from backend.matching.address_matcher import compute_address_similarity, extract_address_components
 from backend.matching.duplicate_engine import run_duplicate_detection
-from backend.matching.normalizer import normalize_address, normalize_customer_name, normalize_sales_person
+from backend.matching.normalizer import normalize_address, normalize_sales_person
 from backend.validators.address_validator import validate_address
 
 
@@ -29,7 +29,6 @@ def _rec(row_number: int, customer: str, address: str, sales_person: str, mobile
         "_norm_address": norm_addr,
         "_addr_components": extract_address_components(norm_addr),
         "_norm_sales_person": normalize_sales_person(sales_person),
-        "_norm_customer": normalize_customer_name(customer),
         "_norm_email": "",
     }
 
@@ -104,7 +103,7 @@ def test_same_address_same_vs_different_salesperson():
     assert diff_sp.blocked is False
 
 
-def test_clever_variation_customer_and_city_flagged():
+def test_same_customer_name_different_address_not_flagged():
     records = [
         _rec(88, "Rahul Mahajan", "House No. 151, Sector 4, MDC, Panchkula", "Rajat Jain", "9812345678"),
     ]
@@ -116,9 +115,10 @@ def test_clever_variation_customer_and_city_flagged():
         sales_person="Praphul",
         records=records,
     )
-    assert res.status == "possible_duplicate"
-    assert res.requires_manual_review is True
-    assert res.suspicious_matches[0].row_number == 88
+    assert res.status == "clear"
+    assert res.blocked is False
+    assert res.requires_manual_review is False
+    assert res.suspicious_matches == []
 
 
 def test_offline_address_validator_spelling_and_missing_components():

@@ -116,11 +116,6 @@ LOCATION_ALIASES: dict[str, str] = {
     "sliver city": "silver city",
 }
 
-CUSTOMER_HONORIFICS: set[str] = {
-    "mr", "mrs", "ms", "miss", "dr", "arch", "ar", "col", "brig", "lt",
-    "ca", "sh", "shri", "smt", "ji", "sir", "mam", "maam", "madam", "m", "s", "ms",
-}
-
 
 def is_blank(value: Any) -> bool:
     """Return True if value represents None, NaN, or empty/whitespace text."""
@@ -285,15 +280,6 @@ def normalize_dealer(value: Any) -> str:
         return ""
     canonical = canonicalize_dealer(str(value))
     return normalize_text(canonical)
-
-
-def normalize_customer_name(value: Any) -> str:
-    """Normalize customer name for suspicious-variation checks (strips honorifics)."""
-    norm = normalize_text(value)
-    if not norm:
-        return ""
-    tokens = [t for t in norm.split() if t not in CUSTOMER_HONORIFICS]
-    return " ".join(tokens) if tokens else norm
 
 
 def normalize_email(value: Any) -> str:

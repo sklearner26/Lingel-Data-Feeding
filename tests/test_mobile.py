@@ -27,7 +27,6 @@ def _make_record(row_number: int, customer: str, mobile, sales_person: str = "Su
         "_norm_address": "",
         "_addr_components": None,
         "_norm_sales_person": sales_person.lower(),
-        "_norm_customer": customer.lower(),
         "_norm_email": "",
     }
 

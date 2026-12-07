@@ -48,13 +48,13 @@ flowchart TD
     C -->|No match| E["Priority 2: Normalized Address + Sales Person<br/>(Exact + RapidFuzz + House/Block/Sector/City/PIN)"]
     E -->|">= 95% + Same Sales Person"| F["HARD BLOCK<br/>Address Duplicate"]
     E -->|">= 95% + Different Sales Person"| G["AREA OWNERSHIP CONFLICT<br/>Require manual review"]
-    E -->|"85-94% Address, Exact Email,<br/>or Same Name + City"| H["POSSIBLE VARIATION ALERT<br/>Require manual review"]
+    E -->|"85-94% Address or<br/>Exact Email Match"| H["POSSIBLE VARIATION ALERT<br/>Require manual review"]
     E -->|No match| I["Acquire File Lock -> Re-read Disk -> Re-check<br/>-> Backup -> Atomic OpenPyXL Append"]
 ```
 
 ### Smart Protections Built In
 
-- **Clever-Variation Protection:** Catches attempts to re-submit an existing lead by changing casing, punctuation, word order (`Sec-93` vs `Sector 93`), state/city spellings (`Panjab` -> `Punjab`, `Gurgaon` -> `Gurugram`, `Allahabad` -> `Prayagraj`), omitting mobile numbers while keeping customer + city, or reusing an e-mail.
+- **Clever-Variation Protection:** Catches attempts to re-submit an existing lead by changing casing, punctuation, word order (`Sec-93` vs `Sector 93`), state/city spellings (`Panjab` -> `Punjab`, `Gurgaon` -> `Gurugram`, `Allahabad` -> `Prayagraj`), or reusing an e-mail.
 - **No False City-Only Blocks:** Two different customers in the same city (e.g., `"Chandigarh"` vs `"Chandigarh"` or `"Block A"` vs `"Block B"`) are **not** falsely flagged as duplicates.
 - **Concurrency & Crash Safety:** When saving, the app acquires a `FileLock`, re-reads the latest workbook from disk to block simultaneous duplicate submissions, saves a timestamped backup, writes to a temporary copy using `OpenPyXL`, verifies the written row, and atomically replaces the active workbook (`os.replace`).
 

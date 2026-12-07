@@ -23,7 +23,6 @@ from backend.matching.normalizer import (
     clean_display_value,
     is_blank,
     normalize_address,
-    normalize_customer_name,
     normalize_email,
     normalize_mobile_candidates,
     normalize_sales_person,
@@ -214,7 +213,6 @@ def build_indexed_record(
         "_norm_address": norm_addr,
         "_addr_components": extract_address_components(norm_addr) if norm_addr else None,
         "_norm_sales_person": normalize_sales_person(sp_raw),
-        "_norm_customer": normalize_customer_name(cust_raw),
         "_norm_email": normalize_email(email_raw),
     }
 
