@@ -373,3 +373,100 @@ class SubmissionService:
                 "address_validation": addr_validation,
                 "duplicate_check": _serialize_duplicate_result(dup_result),
             }
+
+    def list_records(
+        self,
+        *,
+        search: str = "",
+        source: str = "all",
+        sheet: str = "",
+        sales_person: str = "",
+        dealer: str = "",
+        order: str = "newest",
+        page: int = 1,
+        page_size: int = 50,
+    ) -> dict[str, Any]:
+        """Return paginated, searchable, filterable view of all cached/loaded records."""
+        excel_records = (
+            self.manager.get_workbook_data(use_cache=True).records
+            if self.manager.is_available()
+            else []
+        )
+        gs_snap = self._get_gsheet_snapshot(force_refresh=False)
+        gs_records = gs_snap.records if gs_snap and gs_snap.connected else []
+        all_records = _combine_records(excel_records, gs_records)
+
+        src_filter = source.strip().lower()
+        sheet_filter = sheet.strip().lower()
+        sp_filter = sales_person.strip().lower()
+        dl_filter = dealer.strip().lower()
+        q = " ".join(search.strip().lower().split())
+
+        distinct_sheets: set[str] = set()
+        filtered: list[dict[str, Any]] = []
+
+        for rec in all_records:
+            raw_sheet = rec.get("_raw_sheet_title") or rec["_sheet_name"]
+            distinct_sheets.add(raw_sheet)
+
+            rec_source = rec.get("_source", "Excel")
+            if src_filter == "google_sheet" and rec_source != "Google Sheet":
+                continue
+            if src_filter == "excel" and rec_source != "Excel":
+                continue
+            if sheet_filter and raw_sheet.lower() != sheet_filter:
+                continue
+
+            disp = rec["_display"]
+            if sp_filter and disp["Sales Person"].lower() != sp_filter:
+                continue
+            if dl_filter and disp["Dealer"].lower() != dl_filter:
+                continue
+
+            if q:
+                haystack = " ".join([
+                    disp["Customer"],
+                    disp["Address"],
+                    disp["Mob. No."],
+                    disp["E-mail"],
+                    disp["Sales Person"],
+                    disp["Offer No."],
+                    disp["Dealer"],
+                    disp["Remarks"],
+                    disp["Date"],
+                    str(rec["_row_number"]),
+                ]).lower()
+                if q not in haystack:
+                    continue
+
+            filtered.append(rec)
+
+        if order == "newest":
+            filtered.reverse()
+
+        total = len(filtered)
+        safe_page_size = max(1, min(page_size, 200))
+        total_pages = max(1, (total + safe_page_size - 1) // safe_page_size)
+        safe_page = max(1, min(page, total_pages))
+        start = (safe_page - 1) * safe_page_size
+        end = start + safe_page_size
+
+        items = [
+            {
+                "source": rec.get("_source", "Excel"),
+                "sheet_name": rec.get("_raw_sheet_title") or rec["_sheet_name"],
+                "row_number": rec["_row_number"],
+                "record": rec["_display"],
+            }
+            for rec in filtered[start:end]
+        ]
+
+        return {
+            "total": total,
+            "total_all": len(all_records),
+            "page": safe_page,
+            "page_size": safe_page_size,
+            "total_pages": total_pages,
+            "sheets": sorted(distinct_sheets),
+            "items": items,
+        }

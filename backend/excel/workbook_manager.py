@@ -12,10 +12,10 @@ from filelock import FileLock
 
 from backend.catalog import canonicalize_dealer, canonicalize_sales_person, is_dealer_name
 from backend.config import (
+    ACTIVE_WORKBOOK_PATH,
     BACKUP_DIR,
     CUSTOM_ENTITIES_PATH,
     DATA_DIR,
-    EXCEL_FILE_PATH,
     MAX_UPLOAD_SIZE_BYTES,
 )
 from backend.excel.excel_reader import WorkbookData, invalidate_cache, load_workbook_data
@@ -23,7 +23,7 @@ from backend.excel.excel_writer import create_backup
 
 
 class WorkbookManager:
-    """Manages active Excel workbook access, locking, uploads, and custom catalog entries."""
+    """Manages uploaded Excel workbook access, locking, and custom catalog entries."""
 
     def __init__(
         self,
@@ -37,7 +37,9 @@ class WorkbookManager:
         self.custom_entities_path = custom_entities_path or (
             self.data_dir / "custom_entities.json" if data_dir else CUSTOM_ENTITIES_PATH
         )
-        self.active_path = excel_path or EXCEL_FILE_PATH
+        self.active_path = excel_path or (
+            self.data_dir / "Quotation Details-latest.xlsx" if data_dir else ACTIVE_WORKBOOK_PATH
+        )
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
 

@@ -18,17 +18,43 @@
     addEntityKind: null,
     map: null,
     marker: null,
+    dataPage: 1,
+    dataTotalPages: 1,
+    dataSearchTimer: null,
   };
 
   // Elements
   const connStatus = document.getElementById("connStatus");
   const gsheetStatus = document.getElementById("gsheetStatus");
   const syncSheetBtn = document.getElementById("syncSheetBtn");
+  const syncTimestampText = document.getElementById("syncTimestampText");
   const workbookMeta = document.getElementById("workbookMeta");
   const noWorkbookBanner = document.getElementById("noWorkbookBanner");
+  const noWorkbookBannerTitle = document.getElementById("noWorkbookBannerTitle");
+  const noWorkbookBannerMsg = document.getElementById("noWorkbookBannerMsg");
   const downloadExcelBtn = document.getElementById("downloadExcelBtn");
   const uploadExcelBtn = document.getElementById("uploadExcelBtn");
   const excelUploadInput = document.getElementById("excelUploadInput");
+
+  // Navigation Tabs & Data Explorer
+  const tabEntryBtn = document.getElementById("tabEntryBtn");
+  const tabDataBtn = document.getElementById("tabDataBtn");
+  const allDataCountBadge = document.getElementById("allDataCountBadge");
+  const entryView = document.getElementById("entryView");
+  const dataView = document.getElementById("dataView");
+  const dataSearchInput = document.getElementById("dataSearchInput");
+  const dataSourceFilter = document.getElementById("dataSourceFilter");
+  const dataSheetFilter = document.getElementById("dataSheetFilter");
+  const dataOrderFilter = document.getElementById("dataOrderFilter");
+  const dataPageSize = document.getElementById("dataPageSize");
+  const dataSummaryBar = document.getElementById("dataSummaryBar");
+  const dataTableBody = document.getElementById("dataTableBody");
+  const paginationInfo = document.getElementById("paginationInfo");
+  const firstPageBtn = document.getElementById("firstPageBtn");
+  const prevPageBtn = document.getElementById("prevPageBtn");
+  const nextPageBtn = document.getElementById("nextPageBtn");
+  const lastPageBtn = document.getElementById("lastPageBtn");
+  const refreshDataViewBtn = document.getElementById("refreshDataViewBtn");
 
   const form = document.getElementById("quotationForm");
   const salutationSel = document.getElementById("salutation");
@@ -403,18 +429,24 @@
     if (!gs || !gs.configured) {
       gsheetStatus.classList.add("hidden");
       syncSheetBtn.classList.add("hidden");
+      syncTimestampText.textContent = "";
       return;
     }
     syncSheetBtn.classList.remove("hidden");
     gsheetStatus.classList.remove("hidden");
     if (gs.connected) {
       gsheetStatus.className = "badge badge-ok";
-      gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows`;
-      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"} (read-only duplicate source)`;
+      const cacheTag = gs.from_local_cache ? " (Cached)" : "";
+      gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows${cacheTag}`;
+      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"} — local cache synced`;
+      syncTimestampText.textContent = gs.synced_at_iso
+        ? `Google Sheet synced: ${gs.synced_at_iso}`
+        : "Google Sheet connected";
     } else {
       gsheetStatus.className = "badge badge-warn";
       gsheetStatus.textContent = "Google Sheet Offline";
       gsheetStatus.title = gs.error || "Could not reach Google Sheet";
+      syncTimestampText.textContent = gs.error ? `Sheet error: ${gs.error}` : "";
     }
   }
 
@@ -432,19 +464,34 @@
       dealerCombo.setItems(data.dealers || []);
       updateGoogleSheetPill(data.google_sheet);
 
+      const gCount = data.google_sheet?.connected ? data.google_sheet.total_records : 0;
+      const xCount = state.workbookAvailable ? data.total_scanned_records : 0;
+      allDataCountBadge.textContent = Math.max(gCount, xCount).toLocaleString();
+
       if (state.workbookAvailable) {
         connStatus.className = "badge badge-ok";
-        connStatus.textContent = "Workbook Connected";
-        workbookMeta.textContent = `${data.workbook_name} | Sheet: ${data.primary_sheet} | ${data.total_records.toLocaleString()} records (${data.total_scanned_records.toLocaleString()} Excel scanned)`;
+        connStatus.textContent = "Excel Uploaded";
+        workbookMeta.textContent = `${data.workbook_name} (${data.total_records.toLocaleString()} rows in ${data.primary_sheet})`;
         noWorkbookBanner.classList.add("hidden");
         downloadExcelBtn.classList.remove("hidden");
       } else {
-        connStatus.className = "badge badge-danger";
-        connStatus.textContent = "No Excel Workbook";
+        connStatus.className = "badge badge-neutral";
+        connStatus.textContent = "No Excel Uploaded";
         workbookMeta.textContent = data.google_sheet?.connected
-          ? "Duplicate check active via Google Sheet; upload .xlsx to save"
-          : "Upload an .xlsx workbook to start";
+          ? "Auto-connected to Google Sheet"
+          : "Upload an .xlsx workbook or connect Google Sheet";
         noWorkbookBanner.classList.remove("hidden");
+        if (data.google_sheet?.connected) {
+          noWorkbookBanner.className = "alert alert-info";
+          noWorkbookBannerTitle.textContent = "Google Sheet Auto-Connected:";
+          noWorkbookBannerMsg.innerHTML =
+            "Duplicate detection is active using your synced Google Sheet cache. Click <strong>Upload Excel</strong> if you also want to save &amp; export new rows into an <code>.xlsx</code> file.";
+        } else {
+          noWorkbookBanner.className = "alert alert-warning";
+          noWorkbookBannerTitle.textContent = "No Active Data Source:";
+          noWorkbookBannerMsg.innerHTML =
+            "Click <strong>Connect / Update Sheet</strong> or <strong>Upload Excel</strong> to begin.";
+        }
         downloadExcelBtn.classList.add("hidden");
       }
     } catch (err) {
@@ -730,18 +777,22 @@
   syncSheetBtn.addEventListener("click", async () => {
     syncSheetBtn.disabled = true;
     const origText = syncSheetBtn.textContent;
-    syncSheetBtn.textContent = "Syncing...";
+    syncSheetBtn.textContent = "Updating Cache...";
     try {
       const res = await fetch("/api/sheets/refresh", { method: "POST" });
       const data = await res.json();
       if (res.ok && data.google_sheet) {
         updateGoogleSheetPill(data.google_sheet);
+        allDataCountBadge.textContent = data.google_sheet.total_records.toLocaleString();
         showBanner(
           data.google_sheet.connected ? "success" : "warning",
           data.google_sheet.connected
-            ? `<strong>Google Sheet Synced:</strong> Loaded ${data.google_sheet.total_records.toLocaleString()} records for duplicate detection.`
+            ? `<strong>Google Sheet Connected &amp; Cached:</strong> Fetched ${data.google_sheet.total_records.toLocaleString()} records into local cache.`
             : `<strong>Google Sheet Offline:</strong> ${escapeHtml(data.google_sheet.error || "Could not refresh.")}`
         );
+        if (!dataView.classList.contains("hidden")) {
+          loadRecordsTable(1);
+        }
       }
     } catch (err) {
       showBanner("warning", `<strong>Google Sheet Sync Failed:</strong> ${escapeHtml(err.message)}`);
@@ -1032,6 +1083,119 @@
       searchMap();
     }
   });
+
+  // Navigation Tabs & View All Data Explorer
+  function switchTab(tab) {
+    if (tab === "data") {
+      tabEntryBtn.classList.remove("active");
+      tabEntryBtn.setAttribute("aria-selected", "false");
+      tabDataBtn.classList.add("active");
+      tabDataBtn.setAttribute("aria-selected", "true");
+      entryView.classList.add("hidden");
+      dataView.classList.remove("hidden");
+      loadRecordsTable(state.dataPage);
+    } else {
+      tabDataBtn.classList.remove("active");
+      tabDataBtn.setAttribute("aria-selected", "false");
+      tabEntryBtn.classList.add("active");
+      tabEntryBtn.setAttribute("aria-selected", "true");
+      dataView.classList.add("hidden");
+      entryView.classList.remove("hidden");
+    }
+  }
+
+  tabEntryBtn.addEventListener("click", () => switchTab("entry"));
+  tabDataBtn.addEventListener("click", () => switchTab("data"));
+
+  async function loadRecordsTable(page = 1) {
+    state.dataPage = page;
+    dataSummaryBar.textContent = "Loading records...";
+    const params = new URLSearchParams({
+      search: dataSearchInput.value.trim(),
+      source: dataSourceFilter.value,
+      sheet: dataSheetFilter.value,
+      order: dataOrderFilter.value,
+      page: String(page),
+      page_size: dataPageSize.value,
+    });
+    try {
+      const res = await fetch(`/api/records?${params.toString()}`);
+      const data = await res.json();
+      state.dataTotalPages = data.total_pages || 1;
+      allDataCountBadge.textContent = (data.total_all || 0).toLocaleString();
+
+      // Populate sheet filter once if needed
+      const currentSheetVal = dataSheetFilter.value;
+      const existingOpts = Array.from(dataSheetFilter.options).map((o) => o.value);
+      const nextOpts = [""].concat(data.sheets || []);
+      if (JSON.stringify(existingOpts) !== JSON.stringify(nextOpts)) {
+        dataSheetFilter.innerHTML = '<option value="">All Worksheets</option>';
+        for (const s of data.sheets || []) {
+          const opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s;
+          dataSheetFilter.appendChild(opt);
+        }
+        if (nextOpts.includes(currentSheetVal)) {
+          dataSheetFilter.value = currentSheetVal;
+        }
+      }
+
+      if (data.total === 0) {
+        dataSummaryBar.textContent = `0 matching records (out of ${(data.total_all || 0).toLocaleString()} total cached records)`;
+        dataTableBody.innerHTML = `<tr><td colspan="13" style="text-align:center;padding:24px;color:#64748b;">No records match your current search/filters.</td></tr>`;
+      } else {
+        const startRow = (data.page - 1) * data.page_size + 1;
+        const endRow = Math.min(data.page * data.page_size, data.total);
+        dataSummaryBar.textContent = `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${data.total.toLocaleString()} matching records (${(data.total_all || 0).toLocaleString()} total cached)`;
+        dataTableBody.innerHTML = data.items
+          .map((item) => {
+            const r = item.record;
+            const srcClass = item.source === "Google Sheet" ? "source-gs" : "source-xl";
+            return `
+              <tr>
+                <td><strong>${item.row_number}</strong></td>
+                <td><span class="source-pill ${srcClass}">${escapeHtml(item.source)}</span></td>
+                <td>${escapeHtml(item.sheet_name)}</td>
+                <td>${escapeHtml(r["Salutation"])}</td>
+                <td><strong>${escapeHtml(r["Customer"])}</strong></td>
+                <td>${escapeHtml(r["Address"])}</td>
+                <td>${escapeHtml(r["Mob. No."])}</td>
+                <td>${escapeHtml(r["E-mail"])}</td>
+                <td>${escapeHtml(r["Sales Person"])}</td>
+                <td>${escapeHtml(r["Offer No."])}</td>
+                <td>${escapeHtml(r["Dealer"])}</td>
+                <td>${escapeHtml(r["Remarks"])}</td>
+                <td style="white-space:nowrap;">${escapeHtml(r["Date"])}</td>
+              </tr>
+            `;
+          })
+          .join("");
+      }
+
+      paginationInfo.textContent = `Page ${data.page} of ${state.dataTotalPages}`;
+      firstPageBtn.disabled = data.page <= 1;
+      prevPageBtn.disabled = data.page <= 1;
+      nextPageBtn.disabled = data.page >= state.dataTotalPages;
+      lastPageBtn.disabled = data.page >= state.dataTotalPages;
+    } catch (err) {
+      dataSummaryBar.textContent = `Failed to load records: ${err.message}`;
+    }
+  }
+
+  dataSearchInput.addEventListener("input", () => {
+    clearTimeout(state.dataSearchTimer);
+    state.dataSearchTimer = setTimeout(() => loadRecordsTable(1), 220);
+  });
+  dataSourceFilter.addEventListener("change", () => loadRecordsTable(1));
+  dataSheetFilter.addEventListener("change", () => loadRecordsTable(1));
+  dataOrderFilter.addEventListener("change", () => loadRecordsTable(1));
+  dataPageSize.addEventListener("change", () => loadRecordsTable(1));
+  refreshDataViewBtn.addEventListener("click", () => loadRecordsTable(state.dataPage));
+  firstPageBtn.addEventListener("click", () => loadRecordsTable(1));
+  prevPageBtn.addEventListener("click", () => loadRecordsTable(Math.max(1, state.dataPage - 1)));
+  nextPageBtn.addEventListener("click", () => loadRecordsTable(Math.min(state.dataTotalPages, state.dataPage + 1)));
+  lastPageBtn.addEventListener("click", () => loadRecordsTable(state.dataTotalPages));
 
   // Init
   setTodayDate();

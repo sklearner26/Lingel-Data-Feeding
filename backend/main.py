@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
+import threading
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
@@ -49,17 +51,29 @@ def create_app(
     manager: WorkbookManager | None = None,
     sheets_reader: GoogleSheetsReader | None = None,
 ) -> FastAPI:
-    app = FastAPI(
-        title="Smart Quotation Data Feeding",
-        description="Excel & Google Sheets duplicate detection with safe Excel appending.",
-        version="1.1.0",
-    )
-
     wb_manager = manager or WorkbookManager()
     # In default production/local startup (manager is None), auto-wire GoogleSheetsReader if configured.
     # In isolated unit tests passing a custom manager, keep sheets_reader None unless explicitly passed.
     gs_reader = sheets_reader if sheets_reader is not None else (GoogleSheetsReader() if manager is None else None)
     submission_service = SubmissionService(wb_manager, sheets_reader=gs_reader)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Auto-connect to Google Sheet on startup and populate local Render cache in background
+        if manager is None and gs_reader is not None and gs_reader.is_configured():
+            threading.Thread(
+                target=lambda: gs_reader.fetch_snapshot(force_refresh=True),
+                daemon=True,
+            ).start()
+        yield
+
+    app = FastAPI(
+        title="Smart Quotation Data Feeding",
+        description="Auto-connected Google Sheets + Excel duplicate detection with local cache & data viewer.",
+        version="1.2.0",
+        lifespan=lifespan,
+    )
+
     app.state.workbook_manager = wb_manager
     app.state.sheets_reader = gs_reader
     app.state.submission_service = submission_service
@@ -95,6 +109,8 @@ def create_app(
                 "spreadsheet_title": None,
                 "total_records": 0,
                 "sheets": [],
+                "synced_at_iso": None,
+                "from_local_cache": False,
                 "error": None,
             }
         snap = gs_reader.fetch_snapshot(force_refresh=force_refresh)
@@ -104,6 +120,8 @@ def create_app(
             "spreadsheet_title": snap.spreadsheet_title,
             "total_records": snap.total_records,
             "sheets": snap.sheets_summary,
+            "synced_at_iso": snap.synced_at_iso,
+            "from_local_cache": snap.from_local_cache,
             "error": snap.error,
         }
 
@@ -164,6 +182,28 @@ def create_app(
             raise HTTPException(status_code=400, detail="Google Sheet is not configured.")
         gs_info = _gsheet_status(force_refresh=True)
         return {"ok": gs_info["connected"], "google_sheet": gs_info}
+
+    @app.get("/api/records")
+    async def list_all_records(
+        search: str = Query("", max_length=200),
+        source: str = Query("all"),
+        sheet: str = Query(""),
+        sales_person: str = Query(""),
+        dealer: str = Query(""),
+        order: str = Query("newest"),
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+    ):
+        return submission_service.list_records(
+            search=search,
+            source=source,
+            sheet=sheet,
+            sales_person=sales_person,
+            dealer=dealer,
+            order=order,
+            page=page,
+            page_size=page_size,
+        )
 
     @app.post("/api/upload/inspect")
     async def inspect_upload(file: UploadFile = File(...)):

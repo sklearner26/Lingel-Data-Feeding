@@ -172,3 +172,50 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
     ref = client.post("/api/sheets/refresh")
     assert ref.status_code == 200
     assert ref.json()["google_sheet"]["total_records"] == 2
+
+    # View All Data endpoint supports search, filter, and pagination
+    recs_all = client.get("/api/records?order=newest&page=1&page_size=50").json()
+    assert recs_all["total"] == 2
+    assert recs_all["items"][0]["record"]["Customer"] == "CA Tarun Gupta"
+    assert recs_all["items"][0]["source"] == "Google Sheet"
+
+    recs_search = client.get("/api/records?search=Tarun").json()
+    assert recs_search["total"] == 1
+    assert recs_search["items"][0]["row_number"] == 18705
+
+
+def test_local_render_cache_save_and_reload(tmp_path: Path):
+    cache_file = tmp_path / "gsheet_cache.json"
+    reader = GoogleSheetsReader(
+        sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit",
+        cache_path=cache_file,
+    )
+    gs_rec = _make_gs_record(10, "Cached Customer", "Sector 14, Gurugram", "9811112222", "Bir Singh")
+    snap = GoogleSheetSnapshot(
+        connected=True,
+        spreadsheet_title="Quotation Details-latest",
+        spreadsheet_id="abc123",
+        sheets_summary=[{"sheet_name": "Start From-67378- Offer No.", "record_count": 1}],
+        records=[gs_rec],
+        total_records=1,
+        synced_at_iso="07-12-2026 03:20:00 PM",
+    )
+    reader._save_local_cache(snap)
+    assert cache_file.exists()
+
+    # Simulate app restart with a fresh GoogleSheetsReader loading from local Render cache
+    reader2 = GoogleSheetsReader(
+        sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit",
+        cache_path=cache_file,
+    )
+    loaded = reader2._load_local_cache()
+    assert loaded is not None
+    assert loaded.connected is True
+    assert loaded.from_local_cache is True
+    assert loaded.total_records == 1
+    assert loaded.records[0]["_display"]["Customer"] == "Cached Customer"
+
+
+def test_workbook_manager_never_fetches_from_repo_root():
+    manager = WorkbookManager()
+    assert manager.active_path.parent == manager.data_dir

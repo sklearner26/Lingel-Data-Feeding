@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Quotation Data Feeding</title>
-  <link rel="stylesheet" href="/static/style.css?v=6" />
+  <link rel="stylesheet" href="/static/style.css?v=7" />
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -24,12 +24,12 @@
 
       <div class="workbook-controls">
         <div class="status-pills">
-          <span id="connStatus" class="badge badge-neutral">Checking workbook...</span>
-          <span id="gsheetStatus" class="badge badge-neutral hidden">Google Sheet...</span>
+          <span id="gsheetStatus" class="badge badge-neutral hidden">Connecting Google Sheet...</span>
+          <span id="connStatus" class="badge badge-neutral">Checking Excel...</span>
           <span id="workbookMeta" class="meta-text">Loading...</span>
         </div>
         <div class="header-actions">
-          <button type="button" id="syncSheetBtn" class="btn btn-secondary hidden">Sync Google Sheet</button>
+          <button type="button" id="syncSheetBtn" class="btn btn-secondary hidden">Connect / Update Sheet</button>
           <input type="file" id="excelUploadInput" accept=".xlsx" hidden />
           <button type="button" id="uploadExcelBtn" class="btn btn-secondary">Upload Excel</button>
           <a id="downloadExcelBtn" href="/api/download" class="btn btn-primary" download>Download Updated Excel</a>
@@ -38,12 +38,28 @@
     </div>
   </header>
 
-  <main class="container main-grid">
+  <nav class="subnav">
+    <div class="container subnav-inner">
+      <div class="nav-tabs" role="tablist">
+        <button type="button" id="tabEntryBtn" class="nav-tab active" role="tab" aria-selected="true">
+          Quotation Entry
+        </button>
+        <button type="button" id="tabDataBtn" class="nav-tab" role="tab" aria-selected="false">
+          View All Data <span id="allDataCountBadge" class="tab-count">0</span>
+        </button>
+      </div>
+      <span id="syncTimestampText" class="meta-text"></span>
+    </div>
+  </nav>
+
+  <main id="entryView" class="container main-grid">
     <!-- Empty / Upload Prompt Banner -->
-    <section id="noWorkbookBanner" class="alert alert-warning hidden">
+    <section id="noWorkbookBanner" class="alert alert-info hidden">
       <div>
-        <strong>Workbook Unavailable:</strong> No active Excel workbook was found on disk.
-        Please click <strong>Upload Excel</strong> to upload <code>Quotation Details-latest.xlsx</code>.
+        <strong id="noWorkbookBannerTitle">No Uploaded Excel Workbook:</strong>
+        <span id="noWorkbookBannerMsg">
+          Google Sheet duplicate detection is active. Click <strong>Upload Excel</strong> to upload an <code>.xlsx</code> workbook when you want to save or export new records.
+        </span>
       </div>
     </section>
 
@@ -266,6 +282,82 @@
     </section>
   </main>
 
+  <!-- View All Data Explorer -->
+  <section id="dataView" class="container data-view hidden">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2>All Quotation Records (Local Cache &amp; Workbook)</h2>
+          <p class="card-subtitle">Search and browse all records fetched from Google Sheets and uploaded Excel</p>
+        </div>
+        <div class="data-header-actions">
+          <button type="button" id="refreshDataViewBtn" class="btn btn-secondary btn-sm">Refresh Table</button>
+        </div>
+      </div>
+
+      <div class="data-toolbar">
+        <input
+          type="text"
+          id="dataSearchInput"
+          class="data-search-input"
+          placeholder="Search by customer, mobile, address, salesperson, dealer, offer no., or date..."
+        />
+        <select id="dataSourceFilter" aria-label="Filter by source">
+          <option value="all">All Sources</option>
+          <option value="google_sheet">Google Sheet Only</option>
+          <option value="excel">Uploaded Excel Only</option>
+        </select>
+        <select id="dataSheetFilter" aria-label="Filter by worksheet">
+          <option value="">All Worksheets</option>
+        </select>
+        <select id="dataOrderFilter" aria-label="Sort order">
+          <option value="newest">Newest First</option>
+          <option value="sheet">Sheet Order</option>
+        </select>
+        <select id="dataPageSize" aria-label="Rows per page">
+          <option value="25">25 / page</option>
+          <option value="50" selected>50 / page</option>
+          <option value="100">100 / page</option>
+        </select>
+      </div>
+
+      <div id="dataSummaryBar" class="data-summary-bar">Loading records...</div>
+
+      <div class="table-scroll">
+        <table class="data-grid-table">
+          <thead>
+            <tr>
+              <th>Row #</th>
+              <th>Source</th>
+              <th>Sheet</th>
+              <th>Salutation</th>
+              <th>Customer</th>
+              <th>Address</th>
+              <th>Mob. No.</th>
+              <th>E-mail</th>
+              <th>Sales Person</th>
+              <th>Offer No.</th>
+              <th>Dealer</th>
+              <th>Remarks</th>
+              <th>Date</th>
+            </tr>
+          </thead>
+          <tbody id="dataTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="pagination-bar">
+        <div id="paginationInfo" class="meta-text">Page 1 of 1</div>
+        <div class="pagination-btns">
+          <button type="button" id="firstPageBtn" class="btn btn-secondary btn-sm">First</button>
+          <button type="button" id="prevPageBtn" class="btn btn-secondary btn-sm">Previous</button>
+          <button type="button" id="nextPageBtn" class="btn btn-secondary btn-sm">Next</button>
+          <button type="button" id="lastPageBtn" class="btn btn-secondary btn-sm">Last</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Upload Inspection & Confirmation Modal -->
   <div id="uploadModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-content">
@@ -298,6 +390,6 @@
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     crossorigin=""
   ></script>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>

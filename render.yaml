@@ -15,8 +15,6 @@ services:
         value: "3.12.8"
       - key: DATA_DIR
         value: /data
-      - key: EXCEL_FILE_PATH
-        value: /data/Quotation Details-latest.xlsx
       - key: MAX_UPLOAD_MB
         value: "25"
       - key: GOOGLE_SHEET_URL

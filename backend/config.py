@@ -20,37 +20,10 @@ def _resolve_data_dir() -> Path:
     return BASE_DIR / "data"
 
 
-def _resolve_excel_path(data_dir: Path) -> Path:
-    raw = os.getenv("EXCEL_FILE_PATH", "").strip()
-    if not raw:
-        # Check persistent data_dir first, then default local filename
-        candidate_in_data = data_dir / "Quotation Details-latest.xlsx"
-        if candidate_in_data.exists():
-            return candidate_in_data
-        local_default = BASE_DIR / "Quotation Details-latest.xlsx"
-        if local_default.exists():
-            return local_default
-        return candidate_in_data
-
-    p = Path(raw)
-    if p.is_absolute():
-        return p
-    direct = BASE_DIR / p
-    if direct.exists():
-        return direct
-    # Handle "Data Feeding/Quotation Details-latest.xlsx" when CWD is already Data Feeding
-    parts = p.parts
-    if len(parts) > 1 and parts[0].lower() == BASE_DIR.name.lower():
-        stripped = BASE_DIR.joinpath(*parts[1:])
-        if stripped.exists():
-            return stripped
-        return stripped
-    return direct
-
-
 DATA_DIR: Path = _resolve_data_dir()
 BACKUP_DIR: Path = DATA_DIR / "backups"
-EXCEL_FILE_PATH: Path = _resolve_excel_path(DATA_DIR)
+ACTIVE_WORKBOOK_PATH: Path = DATA_DIR / "Quotation Details-latest.xlsx"
+GSHEET_CACHE_PATH: Path = DATA_DIR / "gsheet_cache.json"
 CUSTOM_ENTITIES_PATH: Path = DATA_DIR / "custom_entities.json"
 
 MAX_UPLOAD_SIZE_BYTES: int = int(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024
