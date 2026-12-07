@@ -1121,8 +1121,15 @@
     try {
       const res = await fetch(`/api/records?${params.toString()}`);
       const data = await res.json();
-      state.dataTotalPages = data.total_pages || 1;
-      allDataCountBadge.textContent = (data.total_all || 0).toLocaleString();
+      if (!res.ok) {
+        throw new Error(data?.detail || `HTTP ${res.status}`);
+      }
+      const total = Number(data.total ?? 0);
+      const totalAll = Number(data.total_all ?? 0);
+      const curPage = Number(data.page ?? 1);
+      const pageSize = Number(data.page_size ?? 50);
+      state.dataTotalPages = Number(data.total_pages ?? 1);
+      allDataCountBadge.textContent = totalAll.toLocaleString();
 
       // Populate sheet filter once if needed
       const currentSheetVal = dataSheetFilter.value;
@@ -1141,16 +1148,16 @@
         }
       }
 
-      if (data.total === 0) {
-        dataSummaryBar.textContent = `0 matching records (out of ${(data.total_all || 0).toLocaleString()} total cached records)`;
+      if (total === 0) {
+        dataSummaryBar.textContent = `0 matching records (out of ${totalAll.toLocaleString()} total cached records)`;
         dataTableBody.innerHTML = `<tr><td colspan="13" style="text-align:center;padding:24px;color:#64748b;">No records match your current search/filters.</td></tr>`;
       } else {
-        const startRow = (data.page - 1) * data.page_size + 1;
-        const endRow = Math.min(data.page * data.page_size, data.total);
-        dataSummaryBar.textContent = `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${data.total.toLocaleString()} matching records (${(data.total_all || 0).toLocaleString()} total cached)`;
-        dataTableBody.innerHTML = data.items
+        const startRow = (curPage - 1) * pageSize + 1;
+        const endRow = Math.min(curPage * pageSize, total);
+        dataSummaryBar.textContent = `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${total.toLocaleString()} matching records (${totalAll.toLocaleString()} total cached)`;
+        dataTableBody.innerHTML = (data.items || [])
           .map((item) => {
-            const r = item.record;
+            const r = item.record || {};
             const srcClass = item.source === "Google Sheet" ? "source-gs" : "source-xl";
             return `
               <tr>
@@ -1173,11 +1180,11 @@
           .join("");
       }
 
-      paginationInfo.textContent = `Page ${data.page} of ${state.dataTotalPages}`;
-      firstPageBtn.disabled = data.page <= 1;
-      prevPageBtn.disabled = data.page <= 1;
-      nextPageBtn.disabled = data.page >= state.dataTotalPages;
-      lastPageBtn.disabled = data.page >= state.dataTotalPages;
+      paginationInfo.textContent = `Page ${curPage} of ${state.dataTotalPages}`;
+      firstPageBtn.disabled = curPage <= 1;
+      prevPageBtn.disabled = curPage <= 1;
+      nextPageBtn.disabled = curPage >= state.dataTotalPages;
+      lastPageBtn.disabled = curPage >= state.dataTotalPages;
     } catch (err) {
       dataSummaryBar.textContent = `Failed to load records: ${err.message}`;
     }
