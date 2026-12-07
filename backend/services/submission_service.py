@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 from typing import Any
 
 from backend.catalog import (
@@ -350,6 +353,12 @@ class SubmissionService:
                     record=cleaned,
                 )
                 updated_wb = self.manager.get_workbook_data(use_cache=False)
+                verified_location = self._save_verified_location(
+                    payload=payload,
+                    cleaned=cleaned,
+                    target_sheet=wb_data.primary_sheet,
+                    inserted_row=inserted_row,
+                )
             except Exception as exc:
                 return {
                     "ok": False,
@@ -370,9 +379,61 @@ class SubmissionService:
                 "total_records": updated_wb.primary_record_count,
                 "total_scanned_records": updated_wb.total_scanned_records,
                 "record": cleaned,
+                "verified_location": verified_location,
                 "address_validation": addr_validation,
                 "duplicate_check": _serialize_duplicate_result(dup_result),
             }
+
+    def _save_verified_location(
+        self,
+        *,
+        payload: dict[str, Any],
+        cleaned: dict[str, str],
+        target_sheet: str,
+        inserted_row: int,
+    ) -> dict[str, Any] | None:
+        """Persist original address, standardized address, lat/lon & location details in DATA_DIR."""
+        meta = payload.get("address_verification")
+        if not isinstance(meta, dict):
+            return None
+
+        original_addr = " ".join(str(meta.get("original_address") or cleaned["Address"]).strip().split())
+        standardized_addr = " ".join(str(meta.get("standardized_address") or cleaned["Address"]).strip().split())
+        lat = meta.get("latitude")
+        lon = meta.get("longitude")
+        if lat is None and lon is None and not meta.get("location_details"):
+            return None
+
+        entry = {
+            "sheet_name": target_sheet,
+            "row_number": inserted_row,
+            "customer": cleaned["Customer"],
+            "mobile": cleaned["Mob. No."],
+            "sales_person": cleaned["Sales Person"],
+            "date": cleaned["Date"],
+            "original_address": original_addr,
+            "standardized_address": standardized_addr,
+            "latitude": round(float(lat), 6) if lat is not None else None,
+            "longitude": round(float(lon), 6) if lon is not None else None,
+            "pin_adjusted": bool(meta.get("pin_adjusted", False)),
+            "location_details": meta.get("location_details") or {},
+            "saved_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
+        }
+
+        loc_path = self.manager.data_dir / "verified_locations.json"
+        existing: list[dict[str, Any]] = []
+        if loc_path.exists():
+            try:
+                loaded = json.loads(loc_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception:
+                existing = []
+        existing.append(entry)
+        tmp_path = loc_path.with_name(f".{loc_path.name}.{os.getpid()}.tmp")
+        tmp_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_path, loc_path)
+        return entry
 
     def list_records(
         self,

@@ -25,6 +25,15 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 TEMPLATES = Jinja2Templates(directory=str(FRONTEND_DIR / "templates"))
 
 
+class AddressVerificationMeta(BaseModel):
+    original_address: str | None = ""
+    standardized_address: str | None = ""
+    latitude: float | None = None
+    longitude: float | None = None
+    pin_adjusted: bool = False
+    location_details: dict[str, Any] = Field(default_factory=dict)
+
+
 class QuotationPayload(BaseModel):
     salutation: str | None = ""
     customer: str = ""
@@ -36,6 +45,7 @@ class QuotationPayload(BaseModel):
     remarks: str | None = ""
     date: str = ""
     confirm_manual_review: bool = False
+    address_verification: AddressVerificationMeta | None = None
 
 
 class ConfirmUploadPayload(BaseModel):

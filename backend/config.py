@@ -27,6 +27,7 @@ GSHEET_CACHE_PATH: Path = DATA_DIR / "gsheet_cache.json"
 SAVED_GOOGLE_CREDENTIALS_PATH: Path = DATA_DIR / "google_credentials.json"
 SAVED_GOOGLE_SHEET_CONFIG_PATH: Path = DATA_DIR / "google_sheet_config.json"
 CUSTOM_ENTITIES_PATH: Path = DATA_DIR / "custom_entities.json"
+VERIFIED_LOCATIONS_PATH: Path = DATA_DIR / "verified_locations.json"
 
 MAX_UPLOAD_SIZE_BYTES: int = int(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 ALLOWED_EXTENSIONS: tuple[str, ...] = (".xlsx",)
@@ -35,10 +36,11 @@ ALLOWED_EXTENSIONS: tuple[str, ...] = (".xlsx",)
 ADDRESS_STRONG_THRESHOLD: float = float(os.getenv("ADDRESS_STRONG_THRESHOLD", "95.0"))
 ADDRESS_POSSIBLE_THRESHOLD: float = float(os.getenv("ADDRESS_POSSIBLE_THRESHOLD", "85.0"))
 
-# Optional online OpenStreetMap Nominatim geocoding
-NOMINATIM_URL: str = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
-NOMINATIM_REVERSE_URL: str = os.getenv("NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse")
+# Optional online Photon (OpenStreetMap) geocoding
+PHOTON_SEARCH_URL: str = os.getenv("PHOTON_SEARCH_URL", "https://photon.komoot.io/api")
+PHOTON_REVERSE_URL: str = os.getenv("PHOTON_REVERSE_URL", "https://photon.komoot.io/reverse")
 GEOCODE_TIMEOUT_SECONDS: float = float(os.getenv("GEOCODE_TIMEOUT_SECONDS", "6.0"))
+GEOCODE_CACHE_TTL_SECONDS: int = int(os.getenv("GEOCODE_CACHE_TTL_SECONDS", "600"))
 
 # Optional read-only Google Sheets duplicate-detection source
 DEFAULT_GOOGLE_CREDENTIAL_FILE: Path = BASE_DIR / "quotation-checker-credential.json"

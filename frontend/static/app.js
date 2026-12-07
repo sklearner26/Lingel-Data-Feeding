@@ -19,6 +19,13 @@
     googleSheetUrl: "",
     map: null,
     marker: null,
+    mapDebounceTimer: null,
+    mapSearchCache: new Map(),
+    mapResults: [],
+    mapActiveIdx: -1,
+    selectedLocation: null,
+    addressVerification: null,
+    originalTypedAddress: "",
     dataPage: 1,
     dataTotalPages: 1,
     dataSearchTimer: null,
@@ -112,10 +119,14 @@
   const locateMapBtn = document.getElementById("locateMapBtn");
   const mapDrawer = document.getElementById("mapDrawer");
   const mapSearchInput = document.getElementById("mapSearchInput");
+  const mapSpinner = document.getElementById("mapSpinner");
+  const mapDropdown = document.getElementById("mapDropdown");
+  const mapCorrectionNotice = document.getElementById("mapCorrectionNotice");
   const mapSearchBtn = document.getElementById("mapSearchBtn");
   const closeMapBtn = document.getElementById("closeMapBtn");
   const mapStatus = document.getElementById("mapStatus");
-  const mapCandidates = document.getElementById("mapCandidates");
+  const selectedLocationCard = document.getElementById("selectedLocationCard");
+  const verifiedPinBanner = document.getElementById("verifiedPinBanner");
 
   function escapeHtml(str) {
     return String(str ?? "")
@@ -551,6 +562,7 @@
       remarks: remarksInput.value,
       date: isoToDDMMYYYY(datePicker.value),
       confirm_manual_review: confirmReview,
+      address_verification: state.addressVerification,
     };
   }
 
@@ -751,9 +763,12 @@
       renderDuplicateCheck(data.duplicate_check);
 
       if (data.ok && data.status === "inserted") {
+        const locNote = data.verified_location
+          ? ` | Location saved (${data.verified_location.latitude}, ${data.verified_location.longitude})`
+          : "";
         showBanner(
           "success",
-          `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)} (Backup: <code>${escapeHtml(data.backup_created)}</code>)`
+          `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)} (Backup: <code>${escapeHtml(data.backup_created)}</code>${escapeHtml(locNote)})`
         );
         await refreshStatus();
       } else if (data.status === "workbook_unavailable") {
@@ -896,6 +911,7 @@
     if (Array.from(salutationSel.options).some((o) => o.value === "Mr.")) {
       salutationSel.value = "Mr.";
     }
+    clearAddressVerification();
     addressValidationPanel.classList.add("hidden");
     duplicatePanel.classList.add("hidden");
     emptyResultsState.classList.remove("hidden");
@@ -1028,10 +1044,42 @@
     }
   });
 
-  // Interactive Geolocation & Map Feature
+  // Interactive Photon + Leaflet Address Verification
+  function clearAddressVerification() {
+    state.selectedLocation = null;
+    state.addressVerification = null;
+    state.originalTypedAddress = "";
+    selectedLocationCard.classList.add("hidden");
+    selectedLocationCard.innerHTML = "";
+    verifiedPinBanner.classList.add("hidden");
+    verifiedPinBanner.innerHTML = "";
+  }
+
+  function updateVerifiedPinBanner() {
+    const av = state.addressVerification;
+    if (!av || av.latitude == null || av.longitude == null) {
+      verifiedPinBanner.classList.add("hidden");
+      verifiedPinBanner.innerHTML = "";
+      return;
+    }
+    const adjNote = av.pin_adjusted ? " (Pin adjusted)" : "";
+    verifiedPinBanner.classList.remove("hidden");
+    verifiedPinBanner.innerHTML = `
+      <span>
+        <strong>Verified Coordinates${adjNote}:</strong> ${Number(av.latitude).toFixed(5)}, ${Number(av.longitude).toFixed(5)}
+        ${av.location_details?.city ? `· ${escapeHtml(av.location_details.city)}` : ""}
+        ${av.location_details?.postcode ? `(${escapeHtml(av.location_details.postcode)})` : ""}
+      </span>
+      <button type="button" id="clearPinBtn" class="btn-link">Clear Pin</button>
+    `;
+    const clearPinBtn = document.getElementById("clearPinBtn");
+    if (clearPinBtn) {
+      clearPinBtn.addEventListener("click", clearAddressVerification);
+    }
+  }
+
   function ensureMapInitialized() {
     if (state.map || typeof L === "undefined") return;
-    // Default centered on India
     state.map = L.map("leafletMap").setView([22.9734, 78.6569], 5);
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 19,
@@ -1039,21 +1087,45 @@
     }).addTo(state.map);
 
     state.map.on("click", async (e) => {
-      const { lat, lng } = e.latlng;
-      placeMarker(lat, lng);
-      mapStatus.textContent = "Resolving address from pinned map location...";
-      const res = await fetch(`/api/geocode/reverse?lat=${lat}&lon=${lng}`);
-      const data = await res.json();
-      if (data.result) {
-        renderMapCandidates([data.result]);
-        mapStatus.textContent = data.message;
-      } else {
-        mapStatus.textContent = data.message || "Could not resolve location.";
-      }
+      await handleManualPinAdjustment(e.latlng.lat, e.latlng.lng);
     });
   }
 
-  function placeMarker(lat, lon) {
+  async function handleManualPinAdjustment(lat, lon) {
+    placeMarker(lat, lon, 16, "Resolving adjusted pin...");
+    mapStatus.textContent = "Resolving adjusted pin location via Photon...";
+    mapSpinner.classList.remove("hidden");
+    try {
+      const res = await fetch(`/api/geocode/reverse?lat=${lat}&lon=${lon}`);
+      const data = await res.json();
+      if (data.result) {
+        selectLocationItem(data.result, true);
+        mapStatus.textContent = data.message;
+      } else {
+        const fallbackLoc = {
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          zoom: 16,
+          formatted_address: addressInput.value.trim(),
+          display_name: `Pinned Coordinates (${lat.toFixed(5)}, ${lon.toFixed(5)})`,
+          accuracy: "Manual Map Pin",
+          city: "",
+          district: "",
+          state: "",
+          postcode: "",
+          location_details: { pin_only: true },
+        };
+        selectLocationItem(fallbackLoc, true);
+        mapStatus.textContent = data.message || "Manual coordinates attached.";
+      }
+    } catch (err) {
+      mapStatus.textContent = `Could not reverse-geocode pin (${err.message}); offline validation still works.`;
+    } finally {
+      mapSpinner.classList.add("hidden");
+    }
+  }
+
+  function placeMarker(lat, lon, zoom = 15, popupText = "") {
     if (!state.map) return;
     if (state.marker) {
       state.marker.setLatLng([lat, lon]);
@@ -1061,72 +1133,191 @@
       state.marker = L.marker([lat, lon], { draggable: true }).addTo(state.map);
       state.marker.on("dragend", async () => {
         const pos = state.marker.getLatLng();
-        const res = await fetch(`/api/geocode/reverse?lat=${pos.lat}&lon=${pos.lng}`);
-        const data = await res.json();
-        if (data.result) {
-          renderMapCandidates([data.result]);
-          mapStatus.textContent = "Updated location from dragged pin.";
-        }
+        await handleManualPinAdjustment(pos.lat, pos.lng);
       });
     }
-    state.map.setView([lat, lon], 15);
+    if (popupText) {
+      state.marker.bindPopup(escapeHtml(popupText)).openPopup();
+    }
+    state.map.setView([lat, lon], zoom);
   }
 
-  function renderMapCandidates(results) {
-    if (!results || results.length === 0) {
-      mapCandidates.innerHTML = "";
+  function selectLocationItem(item, pinAdjusted = false) {
+    if (!state.originalTypedAddress && addressInput.value.trim()) {
+      state.originalTypedAddress = addressInput.value.trim();
+    }
+    state.selectedLocation = item;
+    state.addressVerification = {
+      original_address: state.originalTypedAddress || addressInput.value.trim(),
+      standardized_address: item.formatted_address || addressInput.value.trim(),
+      latitude: item.lat,
+      longitude: item.lon,
+      pin_adjusted: pinAdjusted,
+      location_details: item.location_details || {
+        city: item.city || "",
+        district: item.district || "",
+        state: item.state || "",
+        postcode: item.postcode || "",
+        accuracy: item.accuracy || "",
+      },
+    };
+    placeMarker(item.lat, item.lon, item.zoom || 15, item.formatted_address || `${item.lat}, ${item.lon}`);
+    closeMapDropdown();
+    renderSelectedLocationCard(item, pinAdjusted);
+    updateVerifiedPinBanner();
+  }
+
+  function renderSelectedLocationCard(item, pinAdjusted) {
+    const orig = state.originalTypedAddress || addressInput.value.trim();
+    const badges = [
+      `<span class="badge badge-neutral">${escapeHtml(item.accuracy || "Verified Location")}</span>`,
+      pinAdjusted ? `<span class="badge badge-warn">Pin Adjusted</span>` : "",
+      item.city ? `<span class="badge badge-ok">${escapeHtml(item.city)}</span>` : "",
+      item.state ? `<span class="badge badge-ok">${escapeHtml(item.state)}</span>` : "",
+      item.postcode ? `<span class="badge badge-ok">PIN: ${escapeHtml(item.postcode)}</span>` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+
+    selectedLocationCard.classList.remove("hidden");
+    selectedLocationCard.innerHTML = `
+      <div class="selected-loc-head">
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">${badges}</div>
+        <span class="meta-text">${Number(item.lat).toFixed(5)}, ${Number(item.lon).toFixed(5)}</span>
+      </div>
+      ${orig ? `<div style="margin-bottom:4px;"><strong>Original Entered:</strong> ${escapeHtml(orig)}</div>` : ""}
+      <div><strong>Standardized Address:</strong> ${escapeHtml(item.formatted_address || "Not available")}</div>
+      <div style="font-size:11.5px;color:#64748b;margin-top:4px;">
+        Drag the map pin or click anywhere on the map to adjust the exact location.
+      </div>
+      <div class="selected-loc-actions">
+        ${
+          item.formatted_address
+            ? `<button type="button" id="applyStdAddrBtn" class="btn btn-primary btn-sm">Apply Standardized Address</button>`
+            : ""
+        }
+        <button type="button" id="keepOrigPinBtn" class="btn btn-secondary btn-sm">Keep Original + Save Coordinates</button>
+      </div>
+    `;
+
+    const applyBtn = document.getElementById("applyStdAddrBtn");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        if (!state.originalTypedAddress && addressInput.value.trim()) {
+          state.originalTypedAddress = addressInput.value.trim();
+        }
+        addressInput.value = item.formatted_address;
+        if (state.addressVerification) {
+          state.addressVerification.original_address = state.originalTypedAddress;
+          state.addressVerification.standardized_address = item.formatted_address;
+        }
+        updateVerifiedPinBanner();
+        runCheck();
+      });
+    }
+
+    const keepBtn = document.getElementById("keepOrigPinBtn");
+    if (keepBtn) {
+      keepBtn.addEventListener("click", () => {
+        if (state.addressVerification) {
+          state.addressVerification.original_address = addressInput.value.trim();
+        }
+        updateVerifiedPinBanner();
+        runCheck();
+      });
+    }
+  }
+
+  function closeMapDropdown() {
+    mapDropdown.classList.add("hidden");
+    mapSearchInput.setAttribute("aria-expanded", "false");
+    state.mapActiveIdx = -1;
+  }
+
+  function renderMapDropdown(results) {
+    state.mapResults = results || [];
+    if (state.mapResults.length === 0) {
+      mapDropdown.innerHTML = `<li class="combo-empty">No matching location found in India — try adding city or PIN.</li>`;
+      mapDropdown.classList.remove("hidden");
+      mapSearchInput.setAttribute("aria-expanded", "true");
       return;
     }
-    mapCandidates.innerHTML = results
+
+    state.mapActiveIdx = 0;
+    const header = `<li class="combo-meta" aria-hidden="true">Top ${state.mapResults.length} OpenStreetMap Photon Matches</li>`;
+    const rows = state.mapResults
       .map(
         (r, idx) => `
-      <div class="map-candidate">
-        <div>
-          <span class="badge badge-neutral">${escapeHtml(r.accuracy)}</span>
-          <div style="margin-top:4px;"><strong>${escapeHtml(r.formatted_address)}</strong></div>
-          <div style="font-size:11.5px;color:#64748b;">${escapeHtml(r.display_name)}</div>
+      <li class="combo-option ${idx === state.mapActiveIdx ? "active" : ""}" role="option" data-map-idx="${idx}">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
+          <strong>${escapeHtml(r.formatted_address)}</strong>
+          <span class="badge badge-neutral" style="flex-shrink:0;">${escapeHtml(r.accuracy)}</span>
         </div>
-        <div style="display:flex;flex-direction:column;gap:4px;">
-          <button type="button" class="btn btn-secondary btn-sm" data-pin-idx="${idx}">Pin</button>
-          <button type="button" class="btn btn-primary btn-sm" data-use-idx="${idx}">Use Address</button>
-        </div>
-      </div>
+        <div class="map-option-sub">${Number(r.lat).toFixed(4)}, ${Number(r.lon).toFixed(4)}${r.postcode ? ` · PIN ${escapeHtml(r.postcode)}` : ""}</div>
+      </li>
     `
       )
       .join("");
-
-    mapCandidates.querySelectorAll("[data-pin-idx]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = results[Number(btn.getAttribute("data-pin-idx"))];
-        placeMarker(item.lat, item.lon);
-      });
-    });
-
-    mapCandidates.querySelectorAll("[data-use-idx]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = results[Number(btn.getAttribute("data-use-idx"))];
-        addressInput.value = item.formatted_address;
-        placeMarker(item.lat, item.lon);
-        runCheck();
-      });
-    });
+    mapDropdown.innerHTML = header + rows;
+    mapDropdown.classList.remove("hidden");
+    mapSearchInput.setAttribute("aria-expanded", "true");
   }
 
-  async function searchMap() {
+  mapDropdown.addEventListener("mousedown", (e) => {
+    const li = e.target.closest("[data-map-idx]");
+    if (!li) return;
+    e.preventDefault();
+    const idx = Number(li.getAttribute("data-map-idx"));
+    if (state.mapResults[idx]) {
+      selectLocationItem(state.mapResults[idx], false);
+    }
+  });
+
+  async function searchMap(autoSelectFirst = false) {
     const q = mapSearchInput.value.trim();
-    if (!q) return;
-    mapStatus.textContent = "Searching OpenStreetMap...";
-    mapCandidates.innerHTML = "";
-    try {
-      const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
-      const data = await res.json();
-      mapStatus.textContent = data.message;
-      if (data.results && data.results.length > 0) {
-        placeMarker(data.results[0].lat, data.results[0].lon);
-        renderMapCandidates(data.results);
+    if (q.length < 2) {
+      closeMapDropdown();
+      mapStatus.textContent = "Type at least 2 characters to search Indian addresses.";
+      return;
+    }
+
+    const cacheKey = q.toLowerCase();
+    let data = state.mapSearchCache.get(cacheKey);
+    if (!data) {
+      mapSpinner.classList.remove("hidden");
+      mapStatus.textContent = "Searching OpenStreetMap Photon...";
+      try {
+        const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
+        data = await res.json();
+        if (data.online) {
+          state.mapSearchCache.set(cacheKey, data);
+        }
+      } catch (err) {
+        mapSpinner.classList.add("hidden");
+        mapStatus.textContent = `Map search failed (${err.message}). Core offline validation remains available.`;
+        return;
+      } finally {
+        mapSpinner.classList.add("hidden");
       }
-    } catch (err) {
-      mapStatus.textContent = `Map search failed: ${err.message}. Core offline validation remains available.`;
+    }
+
+    if (data.corrections && data.corrections.length > 0) {
+      mapCorrectionNotice.classList.remove("hidden");
+      mapCorrectionNotice.innerHTML =
+        `<strong>Auto-corrected search:</strong> ` +
+        data.corrections
+          .map((c) => `<code>${escapeHtml(c.original)}</code> &rarr; <code>${escapeHtml(c.suggested)}</code>`)
+          .join(", ") +
+        ` &nbsp;(Query: <em>${escapeHtml(data.corrected_query)}</em>)`;
+    } else {
+      mapCorrectionNotice.classList.add("hidden");
+    }
+
+    mapStatus.textContent = data.message || "";
+    const results = data.results || [];
+    renderMapDropdown(results);
+    if (autoSelectFirst && results.length > 0) {
+      selectLocationItem(results[0], false);
     }
   }
 
@@ -1139,23 +1330,62 @@
         ensureMapInitialized();
         setTimeout(() => state.map && state.map.invalidateSize(), 100);
       }
-      if (!mapSearchInput.value && addressInput.value.trim()) {
-        mapSearchInput.value = addressInput.value.trim();
-        searchMap();
+      const currentAddr = addressInput.value.trim();
+      if (currentAddr) {
+        if (!state.originalTypedAddress) {
+          state.originalTypedAddress = currentAddr;
+        }
+        mapSearchInput.value = currentAddr;
+        searchMap(true);
       }
+      mapSearchInput.focus();
     }
   });
 
   closeMapBtn.addEventListener("click", () => {
+    closeMapDropdown();
     mapDrawer.classList.add("hidden");
   });
 
-  mapSearchBtn.addEventListener("click", searchMap);
-  mapSearchInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      searchMap();
+  mapSearchBtn.addEventListener("click", () => searchMap(false));
+
+  mapSearchInput.addEventListener("input", () => {
+    clearTimeout(state.mapDebounceTimer);
+    const val = mapSearchInput.value.trim();
+    if (val.length < 2) {
+      closeMapDropdown();
+      return;
     }
+    state.mapDebounceTimer = setTimeout(() => searchMap(false), 350);
+  });
+
+  mapSearchInput.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      if (!mapDropdown.classList.contains("hidden") && state.mapResults.length > 0) {
+        e.preventDefault();
+        state.mapActiveIdx = (state.mapActiveIdx + 1) % state.mapResults.length;
+        renderMapDropdown(state.mapResults);
+      }
+    } else if (e.key === "ArrowUp") {
+      if (!mapDropdown.classList.contains("hidden") && state.mapResults.length > 0) {
+        e.preventDefault();
+        state.mapActiveIdx = (state.mapActiveIdx - 1 + state.mapResults.length) % state.mapResults.length;
+        renderMapDropdown(state.mapResults);
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (!mapDropdown.classList.contains("hidden") && state.mapActiveIdx >= 0 && state.mapResults[state.mapActiveIdx]) {
+        selectLocationItem(state.mapResults[state.mapActiveIdx], false);
+      } else {
+        searchMap(false);
+      }
+    } else if (e.key === "Escape") {
+      closeMapDropdown();
+    }
+  });
+
+  mapSearchInput.addEventListener("blur", () => {
+    setTimeout(closeMapDropdown, 150);
   });
 
   // Navigation Tabs & View All Data Explorer

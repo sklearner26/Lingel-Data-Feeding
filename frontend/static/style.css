@@ -904,13 +904,17 @@ input:disabled {
   margin-top: 3px;
 }
 
-/* Map Drawer */
+/* Map Drawer & Photon Autocomplete */
 .map-drawer {
   margin-top: 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  padding: 12px;
+  padding: 14px;
   background: var(--surface-subtle);
+}
+
+.map-search-wrap {
+  position: relative;
 }
 
 .map-toolbar {
@@ -919,8 +923,43 @@ input:disabled {
   margin-bottom: 8px;
 }
 
-.map-toolbar input {
-  height: 36px;
+.map-input-box {
+  position: relative;
+  flex: 1;
+}
+
+.map-input-box input {
+  height: 38px;
+  padding-right: 34px;
+}
+
+.spinner {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 15px;
+  height: 15px;
+  margin-top: -7.5px;
+  border: 2px solid #cbd5e1;
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.map-correction {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e3a8a;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  margin-bottom: 8px;
 }
 
 .map-status {
@@ -930,30 +969,56 @@ input:disabled {
 }
 
 .leaflet-box {
-  height: 250px;
+  height: 270px;
   width: 100%;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: #e2e8f0;
 }
 
-.map-candidates {
+.selected-loc-card {
   margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  font-size: 12.5px;
 }
 
-.map-candidate {
-  background: #fff;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  padding: 10px 12px;
+.selected-loc-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.selected-loc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.verified-pin-bar {
+  margin-top: 6px;
+  padding: 6px 10px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #065f46;
+  border-radius: 6px;
+  font-size: 12px;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  font-size: 12.5px;
+  gap: 8px;
+}
+
+.map-option-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
 }
 
 /* Modals */
