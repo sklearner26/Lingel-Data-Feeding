@@ -227,11 +227,11 @@ def test_connect_button_always_visible_and_needs_credentials_handled(tmp_path: P
     manager = WorkbookManager(excel_path=data_dir / "missing.xlsx", data_dir=data_dir)
     unconfigured_reader = GoogleSheetsReader(
         sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit",
-        credentials_path=tmp_path / "missing_creds.json",
         credentials_json="",
         cache_path=data_dir / "gsheet_cache.json",
         saved_credentials_path=data_dir / "google_credentials.json",
         saved_config_path=data_dir / "google_sheet_config.json",
+        allow_env=False,
     )
     client = TestClient(create_app(manager=manager, sheets_reader=unconfigured_reader))
 
@@ -252,6 +252,7 @@ def test_connect_button_always_visible_and_needs_credentials_handled(tmp_path: P
 
 def test_malformed_sheet_url_falls_back_and_runtime_env_detected(tmp_path: Path, monkeypatch):
     assert extract_spreadsheet_id("https://docs.google.com/spreadsheets/dg2P3uNGPoBdIGp=sharing") == ""
+    assert extract_spreadsheet_id("https://docs.google.com/spreadsheets/d/1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk/edit?") == "1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk"
     monkeypatch.setenv("GOOGLE_SHEET_URL", "https://docs.google.com/spreadsheets/dg2P3uNGPoBdIGp=sharing")
     monkeypatch.setenv(
         "GOOGLE_CREDENTIALS",
@@ -261,7 +262,6 @@ def test_malformed_sheet_url_falls_back_and_runtime_env_detected(tmp_path: Path,
     saved_creds = tmp_path / "saved.json"
     saved_creds.write_text('{"type": "service_account", "private_key": "old"}', encoding="utf-8")
     reader = GoogleSheetsReader(
-        credentials_path=tmp_path / "none.json",
         credentials_json="",
         cache_path=tmp_path / "cache.json",
         saved_credentials_path=saved_creds,
@@ -276,3 +276,36 @@ def test_malformed_sheet_url_falls_back_and_runtime_env_detected(tmp_path: Path,
     cfg_file = tmp_path / "cfg.json"
     cfg_file.write_text('{"sheet_url": "https://docs.google.com/spreadsheets/d/SAVED_ID/edit"}', encoding="utf-8")
     assert reader.spreadsheet_id == "ENV_SHEET_ID_123"
+
+
+def test_individual_render_env_vars_assembly_and_key_normalization(tmp_path: Path, monkeypatch):
+    from backend.sheets.google_sheets_reader import build_service_account_from_individual_env
+
+    # Simulate copying individual JSON key/value lines with quotes/trailing commas and flattened spaces
+    monkeypatch.setenv("type", '"service_account",')
+    monkeypatch.setenv("project_id", '"quotation-checker",')
+    monkeypatch.setenv("private_key_id", "abc123")
+    monkeypatch.setenv("client_email", '"quotation-testing@quotation-checker.iam.gserviceaccount.com",')
+    monkeypatch.setenv("private_key", '"-----BEGIN PRIVATE KEY----- MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj -----END PRIVATE KEY-----",')
+    monkeypatch.setenv("GOOGLE_SHEET_URL", "https://docs.google.com/spreadsheets/d/1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk/edit?")
+
+    info, matched = build_service_account_from_individual_env()
+    assert info is not None
+    assert info["type"] == "service_account"
+    assert info["project_id"] == "quotation-checker"
+    assert info["client_email"] == "quotation-testing@quotation-checker.iam.gserviceaccount.com"
+    assert info["token_uri"] == "https://oauth2.googleapis.com/token"
+    assert info["private_key"].startswith("-----BEGIN PRIVATE KEY-----\n")
+    assert info["private_key"].endswith("\n-----END PRIVATE KEY-----\n")
+    matched_lower = {m.lower() for m in matched}
+    assert "client_email" in matched_lower
+    assert "private_key" in matched_lower
+
+    reader = GoogleSheetsReader(
+        cache_path=tmp_path / "cache.json",
+        saved_credentials_path=tmp_path / "none.json",
+        saved_config_path=tmp_path / "none_cfg.json",
+    )
+    assert reader.is_configured() is True
+    assert reader.spreadsheet_id == "1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk"
+    assert reader.credential_source().startswith("env:individual(")

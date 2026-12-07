@@ -8,8 +8,6 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
-if Path("/etc/secrets/.env").exists():
-    load_dotenv(Path("/etc/secrets/.env"))
 
 
 def _resolve_data_dir() -> Path:
@@ -44,46 +42,11 @@ PHOTON_REVERSE_URL: str = os.getenv("PHOTON_REVERSE_URL", "https://photon.komoot
 GEOCODE_TIMEOUT_SECONDS: float = float(os.getenv("GEOCODE_TIMEOUT_SECONDS", "6.0"))
 GEOCODE_CACHE_TTL_SECONDS: int = int(os.getenv("GEOCODE_CACHE_TTL_SECONDS", "600"))
 
-# Optional read-only Google Sheets duplicate-detection source
-DEFAULT_GOOGLE_CREDENTIAL_FILE: Path = BASE_DIR / "quotation-checker-credential.json"
+# Read-only Google Sheets duplicate-detection source (configured directly via environment variables)
 DEFAULT_GOOGLE_SHEET_URL: str = (
     "https://docs.google.com/spreadsheets/d/1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk/edit?usp=sharing"
 )
 
-
-def _resolve_google_credentials_path() -> Path | None:
-    for env_key in ("GOOGLE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
-        raw = os.getenv(env_key, "").strip()
-        if raw:
-            p = Path(raw)
-            return p if p.is_absolute() else (BASE_DIR / p)
-    for candidate in (
-        DEFAULT_GOOGLE_CREDENTIAL_FILE,
-        Path("/etc/secrets/quotation-checker-credential.json"),
-        Path("/etc/secrets/google_credentials.json"),
-        Path("/etc/secrets/credentials.json"),
-        Path("/etc/secrets/GOOGLE_CREDENTIALS_JSON"),
-    ):
-        if candidate.exists():
-            return candidate
-    return None
-
-
-def _resolve_google_credentials_json() -> str:
-    for env_key in (
-        "GOOGLE_CREDENTIALS_JSON",
-        "GOOGLE_CREDENTIAL_JSON",
-        "GOOGLE_CREDENTIALS",
-        "GOOGLE_SERVICE_ACCOUNT_JSON",
-    ):
-        val = os.getenv(env_key, "").strip()
-        if val:
-            return val
-    return ""
-
-
-GOOGLE_CREDENTIALS_PATH: Path | None = _resolve_google_credentials_path()
-GOOGLE_CREDENTIALS_JSON: str = _resolve_google_credentials_json()
 GOOGLE_SHEET_URL: str = os.getenv("GOOGLE_SHEET_URL", DEFAULT_GOOGLE_SHEET_URL).strip()
 GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "60"))
 

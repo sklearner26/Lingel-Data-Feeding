@@ -19,5 +19,25 @@ services:
         value: "25"
       - key: GOOGLE_SHEET_URL
         value: https://docs.google.com/spreadsheets/d/1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk/edit?usp=sharing
-      - key: GOOGLE_CREDENTIALS_JSON
+      - key: type
+        value: service_account
+      - key: project_id
         sync: false
+      - key: private_key_id
+        sync: false
+      - key: private_key
+        sync: false
+      - key: client_email
+        sync: false
+      - key: client_id
+        sync: false
+      - key: auth_uri
+        value: https://accounts.google.com/o/oauth2/auth
+      - key: token_uri
+        value: https://oauth2.googleapis.com/token
+      - key: auth_provider_x509_cert_url
+        value: https://www.googleapis.com/oauth2/v1/certs
+      - key: client_x509_cert_url
+        sync: false
+      - key: universe_domain
+        value: googleapis.com

@@ -1,4 +1,4 @@
-"""Read-only Google Sheets reader with persistent local Render disk caching."""
+"""Read-only Google Sheets reader with direct Render environment credential assembly & local cache."""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from backend.config import (
-    GOOGLE_CREDENTIALS_JSON,
-    GOOGLE_CREDENTIALS_PATH,
     GOOGLE_SHEET_CACHE_TTL_SECONDS,
     GOOGLE_SHEET_URL,
     GSHEET_CACHE_PATH,
@@ -41,16 +39,79 @@ CANONICAL_CACHE_COL_MAP: dict[str, int] = {
     "Date": 10,
 }
 
+# Individual Google Service Account field -> accepted environment variable names (in priority order)
+INDIVIDUAL_ENV_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "type": ("GOOGLE_TYPE", "TYPE", "type"),
+    "project_id": ("GOOGLE_PROJECT_ID", "GCP_PROJECT_ID", "PROJECT_ID", "project_id"),
+    "private_key_id": ("GOOGLE_PRIVATE_KEY_ID", "PRIVATE_KEY_ID", "private_key_id"),
+    "private_key": ("GOOGLE_PRIVATE_KEY", "GCP_PRIVATE_KEY", "PRIVATE_KEY", "private_key"),
+    "client_email": ("GOOGLE_CLIENT_EMAIL", "GCP_CLIENT_EMAIL", "CLIENT_EMAIL", "client_email"),
+    "client_id": ("GOOGLE_CLIENT_ID", "CLIENT_ID", "client_id"),
+    "auth_uri": ("GOOGLE_AUTH_URI", "AUTH_URI", "auth_uri"),
+    "token_uri": ("GOOGLE_TOKEN_URI", "TOKEN_URI", "token_uri"),
+    "auth_provider_x509_cert_url": (
+        "GOOGLE_AUTH_PROVIDER_X509_CERT_URL",
+        "AUTH_PROVIDER_X509_CERT_URL",
+        "auth_provider_x509_cert_url",
+    ),
+    "client_x509_cert_url": (
+        "GOOGLE_CLIENT_X509_CERT_URL",
+        "CLIENT_X509_CERT_URL",
+        "client_x509_cert_url",
+    ),
+    "universe_domain": ("GOOGLE_UNIVERSE_DOMAIN", "UNIVERSE_DOMAIN", "universe_domain"),
+}
+
+DEFAULT_SERVICE_ACCOUNT_META: dict[str, str] = {
+    "type": "service_account",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+    "universe_domain": "googleapis.com",
+}
+
+
+def _clean_env_scalar(value: str) -> str:
+    """Clean accidental trailing commas and wrapping quotes when copied from JSON."""
+    s = (value or "").strip()
+    if s.endswith(","):
+        s = s[:-1].strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _normalize_pem_private_key(raw_key: str) -> str:
+    """Normalize PEM private key pasted into env vars (escaped \\n, CRLF, quotes, or flattened spaces)."""
+    key = _clean_env_scalar(raw_key)
+    if not key:
+        return ""
+    key = key.replace("\r\n", "\n").replace("\r", "\n")
+    if "\\n" in key:
+        key = key.replace("\\n", "\n")
+
+    # Reconstruct valid PEM lines if newlines were flattened into spaces
+    pem_match = re.match(
+        r"^(-----BEGIN [A-Z0-9 ]+-----)\s*(.*?)\s*(-----END [A-Z0-9 ]+-----)$",
+        key,
+        flags=re.DOTALL,
+    )
+    if pem_match:
+        header, body, footer = pem_match.groups()
+        compact_body = re.sub(r"\s+", "", body)
+        wrapped = "\n".join(compact_body[i : i + 64] for i in range(0, len(compact_body), 64))
+        return f"{header}\n{wrapped}\n{footer}\n"
+    return key
+
 
 def extract_spreadsheet_id(url_or_id: str) -> str:
-    s = (url_or_id or "").strip()
+    s = _clean_env_scalar(url_or_id)
     if not s:
         return ""
     m = SHEET_ID_RE.search(s)
     if m:
         return m.group(1)
-    # Only treat raw input as an ID if it has no URL/path characters
-    if "/" in s or ":" in s or "=" in s:
+    if "/" in s or ":" in s or "=" in s or "?" in s:
         return ""
     return s
 
@@ -58,7 +119,6 @@ def extract_spreadsheet_id(url_or_id: str) -> str:
 def _parse_service_account_json(raw: str) -> dict[str, Any]:
     text = (raw or "").strip()
     if (text.startswith("'") and text.endswith("'")) or (text.startswith('"') and text.endswith('"')):
-        # Only strip wrapping quotes if inner text looks like JSON object
         inner = text[1:-1].strip()
         if inner.startswith("{"):
             text = inner
@@ -68,10 +128,36 @@ def _parse_service_account_json(raw: str) -> dict[str, Any]:
         info = json.loads(text, strict=False)
     if not isinstance(info, dict) or info.get("type") != "service_account" or "private_key" not in info:
         raise ValueError("Invalid Google service account credential JSON.")
-    # Normalize literal \n in private_key if double-escaped
-    if isinstance(info.get("private_key"), str) and "\\n" in info["private_key"] and "\n" not in info["private_key"]:
-        info["private_key"] = info["private_key"].replace("\\n", "\n")
+    info["private_key"] = _normalize_pem_private_key(str(info["private_key"]))
     return info
+
+
+def build_service_account_from_individual_env() -> tuple[dict[str, Any] | None, list[str]]:
+    """Assemble service account dict directly from individual Render/OS environment variables."""
+    assembled: dict[str, Any] = {}
+    matched_keys: list[str] = []
+
+    for field_name, env_names in INDIVIDUAL_ENV_FIELD_ALIASES.items():
+        for env_name in env_names:
+            raw_val = os.getenv(env_name, "")
+            if raw_val and raw_val.strip():
+                cleaned = (
+                    _normalize_pem_private_key(raw_val)
+                    if field_name == "private_key"
+                    else _clean_env_scalar(raw_val)
+                )
+                if cleaned:
+                    assembled[field_name] = cleaned
+                    matched_keys.append(env_name)
+                    break
+
+    if not assembled.get("client_email") or not assembled.get("private_key"):
+        return None, matched_keys
+
+    for k, default_val in DEFAULT_SERVICE_ACCOUNT_META.items():
+        assembled.setdefault(k, default_val)
+
+    return assembled, matched_keys
 
 
 @dataclass
@@ -89,21 +175,20 @@ class GoogleSheetSnapshot:
 
 
 class GoogleSheetsReader:
-    """Reads quotation rows from Google Sheets (read-only) and persists local Render cache."""
+    """Reads quotation rows from Google Sheets (read-only) using direct env credentials & local cache."""
 
     def __init__(
         self,
         sheet_url: str | None = None,
-        credentials_path: Path | None = None,
         credentials_json: str | None = None,
         cache_path: Path | None = None,
         saved_credentials_path: Path | None = None,
         saved_config_path: Path | None = None,
         cache_ttl_seconds: int = GOOGLE_SHEET_CACHE_TTL_SECONDS,
+        allow_env: bool = True,
     ) -> None:
         self.default_sheet_url = (sheet_url if sheet_url is not None else GOOGLE_SHEET_URL).strip()
-        self.credentials_path = credentials_path if credentials_path is not None else GOOGLE_CREDENTIALS_PATH
-        self.credentials_json = credentials_json if credentials_json is not None else GOOGLE_CREDENTIALS_JSON
+        self.credentials_json = (credentials_json or "").strip()
         self.cache_path = cache_path if cache_path is not None else GSHEET_CACHE_PATH
         self.saved_credentials_path = (
             saved_credentials_path if saved_credentials_path is not None else SAVED_GOOGLE_CREDENTIALS_PATH
@@ -112,17 +197,19 @@ class GoogleSheetsReader:
             saved_config_path if saved_config_path is not None else SAVED_GOOGLE_SHEET_CONFIG_PATH
         )
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.allow_env = allow_env
         self._cache: GoogleSheetSnapshot | None = None
 
     @property
     def sheet_url(self) -> str:
-        env_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
-        if env_url and extract_spreadsheet_id(env_url):
-            return env_url
+        if self.allow_env:
+            env_url = _clean_env_scalar(os.getenv("GOOGLE_SHEET_URL", ""))
+            if env_url and extract_spreadsheet_id(env_url):
+                return env_url
         if self.saved_config_path and self.saved_config_path.exists():
             try:
                 cfg = json.loads(self.saved_config_path.read_text(encoding="utf-8"))
-                saved_url = str(cfg.get("sheet_url") or "").strip()
+                saved_url = _clean_env_scalar(str(cfg.get("sheet_url") or ""))
                 if saved_url and extract_spreadsheet_id(saved_url):
                     return saved_url
             except Exception:
@@ -133,62 +220,61 @@ class GoogleSheetsReader:
     def spreadsheet_id(self) -> str:
         return extract_spreadsheet_id(self.sheet_url)
 
-    def _resolve_runtime_credentials(self) -> tuple[str | None, Path | None, str]:
-        """Locate credentials with Render/OS environment variables as highest-priority default."""
-        for env_key in (
-            "GOOGLE_CREDENTIALS_JSON",
-            "GOOGLE_CREDENTIAL_JSON",
-            "GOOGLE_CREDENTIALS",
-            "GOOGLE_SERVICE_ACCOUNT_JSON",
-        ):
-            val = os.getenv(env_key, "").strip()
-            if val:
-                return val, None, f"env:{env_key}"
+    def _resolve_runtime_credentials(self) -> tuple[dict[str, Any] | None, str | None, Path | None, str]:
+        """Resolve credentials directly from environment variables (individual fields or JSON), or saved UI data."""
+        if self.allow_env:
+            # 1. Individual Render/OS env vars (type, project_id, private_key_id, private_key, client_email, etc.)
+            info_dict, matched = build_service_account_from_individual_env()
+            if info_dict is not None:
+                return info_dict, None, None, f"env:individual({','.join(matched)})"
+
+            # 2. Combined JSON env var if provided
+            for env_key in (
+                "GOOGLE_CREDENTIALS_JSON",
+                "GOOGLE_CREDENTIAL_JSON",
+                "GOOGLE_CREDENTIALS",
+                "GOOGLE_SERVICE_ACCOUNT_JSON",
+            ):
+                val = os.getenv(env_key, "").strip()
+                if val:
+                    return None, val, None, f"env:{env_key}"
 
         if self.credentials_json:
-            return self.credentials_json, None, "env:GOOGLE_CREDENTIALS_JSON"
+            return None, self.credentials_json, None, "explicit_json"
 
-        for env_key in ("GOOGLE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
-            raw = os.getenv(env_key, "").strip()
-            if raw and Path(raw).exists():
-                return None, Path(raw), f"env_path:{env_key}"
-
+        # 3. Saved credentials uploaded through the UI Connect modal (stored privately in DATA_DIR)
         if self.saved_credentials_path is not None and self.saved_credentials_path.exists():
-            return None, self.saved_credentials_path, "saved_file"
-        if self.credentials_path is not None and self.credentials_path.exists():
-            return None, self.credentials_path, "local_file"
+            return None, None, self.saved_credentials_path, "saved_ui_credentials"
 
-        secrets_dir = Path("/etc/secrets")
-        if secrets_dir.exists() and secrets_dir.is_dir():
-            for f in sorted(secrets_dir.iterdir()):
-                if f.is_file() and f.stat().st_size < 100_000:
-                    try:
-                        txt = f.read_text(encoding="utf-8", errors="ignore")
-                        if '"service_account"' in txt and '"private_key"' in txt:
-                            return None, f, f"secret_file:{f.name}"
-                    except OSError:
-                        continue
-
-        return None, None, "none"
+        return None, None, None, "none"
 
     def credential_source(self) -> str:
-        _, _, src = self._resolve_runtime_credentials()
+        _, _, _, src = self._resolve_runtime_credentials()
         return src
 
     def is_configured(self) -> bool:
-        raw_json, cred_path, _ = self._resolve_runtime_credentials()
-        has_creds = bool(raw_json) or (cred_path is not None and cred_path.exists())
+        info_dict, raw_json, saved_path, _ = self._resolve_runtime_credentials()
+        has_creds = (
+            info_dict is not None
+            or bool(raw_json)
+            or (saved_path is not None and saved_path.exists())
+        )
         return bool(self.spreadsheet_id and has_creds)
 
     def _build_credentials(self) -> Credentials:
-        raw_json, cred_path, _ = self._resolve_runtime_credentials()
+        info_dict, raw_json, saved_path, _ = self._resolve_runtime_credentials()
+        if info_dict is not None:
+            return Credentials.from_service_account_info(info_dict, scopes=READONLY_SCOPES)
         if raw_json:
             info = _parse_service_account_json(raw_json)
             return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
-        if cred_path is not None and cred_path.exists():
-            info = _parse_service_account_json(cred_path.read_text(encoding="utf-8"))
+        if saved_path is not None and saved_path.exists():
+            info = _parse_service_account_json(saved_path.read_text(encoding="utf-8"))
             return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
-        raise FileNotFoundError("Google service account credentials not found.")
+        raise FileNotFoundError(
+            "Google service account credentials not found in environment variables "
+            "(set client_email + private_key or GOOGLE_CLIENT_EMAIL + GOOGLE_PRIVATE_KEY)."
+        )
 
     def save_credentials_and_url(self, *, sheet_url: str | None = None, credentials_raw: str | None = None) -> None:
         """Persist Google Sheet URL and/or service account JSON privately into DATA_DIR."""
@@ -197,7 +283,7 @@ class GoogleSheetsReader:
             self.saved_credentials_path.parent.mkdir(parents=True, exist_ok=True)
             self.saved_credentials_path.write_text(json.dumps(info, indent=2), encoding="utf-8")
 
-        cleaned_url = (sheet_url or self.sheet_url).strip()
+        cleaned_url = _clean_env_scalar(sheet_url or self.sheet_url)
         if cleaned_url:
             if not extract_spreadsheet_id(cleaned_url):
                 raise ValueError("Invalid Google Sheet URL or ID.")
@@ -280,10 +366,16 @@ class GoogleSheetsReader:
     def fetch_snapshot(self, *, force_refresh: bool = False) -> GoogleSheetSnapshot:
         """Return memory/disk cached or freshly fetched Google Sheet records."""
         if not self.is_configured():
+            _, matched = build_service_account_from_individual_env() if self.allow_env else (None, [])
+            hint = (
+                f"Detected partial env keys ({', '.join(matched)}); ensure both client_email and private_key are set."
+                if matched
+                else "Google Sheet credentials not configured in environment variables yet."
+            )
             return GoogleSheetSnapshot(
                 connected=False,
                 spreadsheet_id=self.spreadsheet_id,
-                error="Google Sheet credentials not configured yet.",
+                error=hint,
             )
 
         now = time.monotonic()
