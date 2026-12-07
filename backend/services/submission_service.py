@@ -1,0 +1,375 @@
+"""Submission orchestration: validation, locked re-read, duplicate detection, and safe append."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict
+from datetime import datetime
+from typing import Any
+
+from backend.catalog import (
+    CANONICAL_DEALERS,
+    CANONICAL_SALES_PERSONS,
+    canonicalize_dealer,
+    canonicalize_sales_person,
+    is_dealer_name,
+)
+from backend.excel.excel_writer import append_record_safely
+from backend.excel.workbook_manager import WorkbookManager
+from backend.matching.duplicate_engine import DuplicateCheckResult, run_duplicate_detection
+from backend.sheets.google_sheets_reader import GoogleSheetSnapshot, GoogleSheetsReader
+from backend.validators.address_validator import AddressValidationResult, validate_address
+from backend.validators.mobile_validator import validate_indian_mobile
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _serialize_address_validation(res: AddressValidationResult) -> dict[str, Any]:
+    return {
+        "valid": res.valid,
+        "is_structurally_complete": res.is_structurally_complete,
+        "detected_city": res.detected_city,
+        "detected_state": res.detected_state,
+        "detected_pin": res.detected_pin,
+        "pin_valid": res.pin_valid,
+        "has_specific_locality": res.has_specific_locality,
+        "missing_components": res.missing_components,
+        "spelling_suggestions": [asdict(s) for s in res.spelling_suggestions],
+        "suggested_address": res.suggested_address,
+        "warnings": res.warnings,
+        "notice": res.notice,
+    }
+
+
+def _serialize_duplicate_result(res: DuplicateCheckResult) -> dict[str, Any]:
+    return {
+        "status": res.status,
+        "blocked": res.blocked,
+        "requires_manual_review": res.requires_manual_review,
+        "summary": res.summary,
+        "mobile_matches": [asdict(m) for m in res.mobile_matches],
+        "address_matches": [asdict(m) for m in res.address_matches],
+        "suspicious_matches": [asdict(s) for s in res.suspicious_matches],
+    }
+
+
+def _validate_fields(
+    payload: dict[str, Any],
+    allowed_sales_persons: list[str],
+    allowed_dealers: list[str],
+) -> tuple[dict[str, str], dict[str, str], dict[str, Any]]:
+    """Validate incoming form payload and return (field_errors, cleaned_data, address_validation)."""
+    errors: dict[str, str] = {}
+
+    salutation = " ".join(str(payload.get("salutation") or "").strip().split())
+    customer = " ".join(str(payload.get("customer") or "").strip().split())
+    address = " ".join(str(payload.get("address") or "").strip().split())
+    mobile_raw = str(payload.get("mobile") or "").strip()
+    email = str(payload.get("email") or "").strip()
+    sales_person_raw = " ".join(str(payload.get("sales_person") or "").strip().split())
+    dealer_raw = " ".join(str(payload.get("dealer") or "").strip().split())
+    remarks = " ".join(str(payload.get("remarks") or "").strip().split())
+    date_raw = str(payload.get("date") or "").strip()
+
+    if not customer:
+        errors["customer"] = "Customer name is required."
+
+    addr_val = validate_address(address)
+    if not addr_val.valid:
+        errors["address"] = "Address is required and cannot be empty."
+
+    mob_val = validate_indian_mobile(mobile_raw)
+    if not mob_val.valid:
+        errors["mobile"] = mob_val.error or "Invalid Indian mobile number."
+
+    if email and not EMAIL_RE.match(email):
+        errors["email"] = "Invalid e-mail format."
+
+    # Sales Person strict dropdown validation (no dealers, no arbitrary unapproved names)
+    allowed_sp_map = {s.lower(): s for s in allowed_sales_persons}
+    sales_person = ""
+    if not sales_person_raw:
+        errors["sales_person"] = "Sales Person is required."
+    elif is_dealer_name(sales_person_raw):
+        errors["sales_person"] = f"'{sales_person_raw}' is a Dealer, not a Sales Person."
+    else:
+        cand_sp = canonicalize_sales_person(sales_person_raw)
+        if cand_sp.lower() in allowed_sp_map:
+            sales_person = allowed_sp_map[cand_sp.lower()]
+        elif sales_person_raw.lower() in allowed_sp_map:
+            sales_person = allowed_sp_map[sales_person_raw.lower()]
+        else:
+            errors["sales_person"] = (
+                "Sales Person must be selected from the approved dropdown (use '+ Add New' first if new)."
+            )
+
+    # Dealer strict dropdown validation (optional field)
+    allowed_dl_map = {d.lower(): d for d in allowed_dealers}
+    dealer = ""
+    if dealer_raw:
+        cand_dl = canonicalize_dealer(dealer_raw)
+        if cand_dl.lower() in allowed_dl_map:
+            dealer = allowed_dl_map[cand_dl.lower()]
+        elif dealer_raw.lower() in allowed_dl_map:
+            dealer = allowed_dl_map[dealer_raw.lower()]
+        else:
+            errors["dealer"] = (
+                "Dealer must be selected from the approved dropdown (use '+ Add New' first if new)."
+            )
+
+    # Date validation (DD-MM-YYYY or YYYY-MM-DD)
+    formatted_date = ""
+    if not date_raw:
+        errors["date"] = "Date is required."
+    else:
+        parsed_dt = None
+        for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                parsed_dt = datetime.strptime(date_raw, fmt)
+                break
+            except ValueError:
+                continue
+        if parsed_dt is None:
+            errors["date"] = "Invalid date format. Expected DD-MM-YYYY."
+        else:
+            formatted_date = parsed_dt.strftime("%d-%m-%Y")
+
+    cleaned = {
+        "Salutation": salutation,
+        "Customer": customer,
+        "Address": address,
+        "Mob. No.": mob_val.normalized if mob_val.valid else mobile_raw,
+        "E-mail": email,
+        "Sales Person": sales_person,
+        "Offer No.": "",  # Always blank for new submissions
+        "Dealer": dealer,
+        "Remarks": remarks,
+        "Date": formatted_date,
+    }
+    return errors, cleaned, _serialize_address_validation(addr_val)
+
+
+def _combine_records(
+    excel_records: list[dict[str, Any]],
+    gsheet_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combine Excel and Google Sheet records without duplicating identical historical rows."""
+    if not gsheet_records:
+        return excel_records
+    if not excel_records:
+        return gsheet_records
+
+    excel_fingerprints = {
+        (
+            r["_sheet_name"],
+            r["_row_number"],
+            r["_display"]["Customer"].lower(),
+            tuple(r.get("_mobile_candidates") or []),
+            r.get("_norm_address", ""),
+        )
+        for r in excel_records
+    }
+    combined = list(excel_records)
+    for gr in gsheet_records:
+        fp = (
+            gr.get("_raw_sheet_title", ""),
+            gr["_row_number"],
+            gr["_display"]["Customer"].lower(),
+            tuple(gr.get("_mobile_candidates") or []),
+            gr.get("_norm_address", ""),
+        )
+        if fp not in excel_fingerprints:
+            combined.append(gr)
+    return combined
+
+
+class SubmissionService:
+    """Coordinates validation, duplicate checking, and atomic Excel record insertion."""
+
+    def __init__(
+        self,
+        manager: WorkbookManager,
+        sheets_reader: GoogleSheetsReader | None = None,
+    ) -> None:
+        self.manager = manager
+        self.sheets_reader = sheets_reader
+
+    def _get_gsheet_snapshot(self, *, force_refresh: bool = False) -> GoogleSheetSnapshot | None:
+        if self.sheets_reader is None or not self.sheets_reader.is_configured():
+            return None
+        return self.sheets_reader.fetch_snapshot(force_refresh=force_refresh)
+
+    def _fallback_dropdown_lists(self) -> tuple[list[str], list[str]]:
+        custom = self.manager.load_custom_entities()
+        sales_set = {sp for sp in CANONICAL_SALES_PERSONS if sp and not is_dealer_name(sp)}
+        for sp in custom["sales_persons"]:
+            if sp and not is_dealer_name(sp):
+                sales_set.add(canonicalize_sales_person(sp))
+        dealer_set = set(CANONICAL_DEALERS)
+        for d in custom["dealers"]:
+            if d:
+                dealer_set.add(canonicalize_dealer(d))
+        return sorted(sales_set, key=str.lower), sorted(dealer_set, key=str.lower)
+
+    def validate_and_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate form inputs & run duplicate detection without modifying Excel."""
+        excel_available = self.manager.is_available()
+        gsheet_snap = self._get_gsheet_snapshot(force_refresh=False)
+        gsheet_connected = bool(gsheet_snap and gsheet_snap.connected)
+
+        if not excel_available and not gsheet_connected:
+            return {
+                "ok": False,
+                "status": "workbook_unavailable",
+                "message": "No active Excel workbook or Google Sheet is loaded. Please upload a workbook first.",
+                "field_errors": {},
+            }
+
+        if excel_available:
+            wb_data = self.manager.get_workbook_data(use_cache=True)
+            sales_persons = wb_data.sales_persons
+            dealers = wb_data.dealers
+            excel_records = wb_data.records
+            primary_sheet = wb_data.primary_sheet
+            total_records = wb_data.primary_record_count
+        else:
+            sales_persons, dealers = self._fallback_dropdown_lists()
+            excel_records = []
+            primary_sheet = None
+            total_records = 0
+
+        all_records = _combine_records(
+            excel_records,
+            gsheet_snap.records if gsheet_connected and gsheet_snap else [],
+        )
+
+        field_errors, cleaned, addr_validation = _validate_fields(
+            payload, sales_persons, dealers
+        )
+
+        dup_result = run_duplicate_detection(
+            customer=cleaned["Customer"],
+            address=cleaned["Address"],
+            mobile=cleaned["Mob. No."],
+            email=cleaned["E-mail"],
+            sales_person=cleaned["Sales Person"] or str(payload.get("sales_person") or ""),
+            records=all_records,
+        )
+
+        can_insert = (
+            excel_available
+            and len(field_errors) == 0
+            and not dup_result.blocked
+            and not dup_result.requires_manual_review
+        )
+
+        return {
+            "ok": len(field_errors) == 0 and not dup_result.blocked,
+            "status": "validation_error" if field_errors else dup_result.status,
+            "can_insert": can_insert,
+            "excel_available": excel_available,
+            "google_sheet_connected": gsheet_connected,
+            "field_errors": field_errors,
+            "cleaned_record": cleaned,
+            "address_validation": addr_validation,
+            "duplicate_check": _serialize_duplicate_result(dup_result),
+            "primary_sheet": primary_sheet,
+            "total_records": total_records,
+        }
+
+    def submit_record(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Acquire lock, re-read latest Excel + Google Sheet records, re-run duplicate detection, and append safely."""
+        if not self.manager.is_available():
+            return {
+                "ok": False,
+                "status": "workbook_unavailable",
+                "message": "No active Excel workbook is loaded. Please upload an Excel workbook to save new records.",
+                "field_errors": {},
+            }
+
+        confirm_manual_review = bool(payload.get("confirm_manual_review", False))
+
+        with self.manager.get_lock():
+            # Step 11: Re-read latest Excel records from disk & fresh Google Sheet inside lock
+            wb_data = self.manager.get_workbook_data(use_cache=False)
+            gsheet_snap = self._get_gsheet_snapshot(force_refresh=True)
+            all_records = _combine_records(
+                wb_data.records,
+                gsheet_snap.records if gsheet_snap and gsheet_snap.connected else [],
+            )
+
+            field_errors, cleaned, addr_validation = _validate_fields(
+                payload, wb_data.sales_persons, wb_data.dealers
+            )
+
+            if field_errors:
+                return {
+                    "ok": False,
+                    "status": "validation_error",
+                    "message": "Please fix the highlighted validation errors.",
+                    "field_errors": field_errors,
+                    "address_validation": addr_validation,
+                }
+
+            # Step 12: Re-run duplicate detection against freshest disk + Google Sheet state
+            dup_result = run_duplicate_detection(
+                customer=cleaned["Customer"],
+                address=cleaned["Address"],
+                mobile=cleaned["Mob. No."],
+                email=cleaned["E-mail"],
+                sales_person=cleaned["Sales Person"],
+                records=all_records,
+            )
+
+            if dup_result.blocked:
+                return {
+                    "ok": False,
+                    "status": dup_result.status,
+                    "message": dup_result.summary,
+                    "field_errors": {},
+                    "address_validation": addr_validation,
+                    "duplicate_check": _serialize_duplicate_result(dup_result),
+                }
+
+            if dup_result.requires_manual_review and not confirm_manual_review:
+                return {
+                    "ok": False,
+                    "status": dup_result.status,
+                    "message": dup_result.summary,
+                    "field_errors": {},
+                    "address_validation": addr_validation,
+                    "duplicate_check": _serialize_duplicate_result(dup_result),
+                }
+
+            # Step 13-14: Append safely and verify
+            try:
+                inserted_row, backup_path = append_record_safely(
+                    active_path=self.manager.active_path,
+                    backup_dir=self.manager.backup_dir,
+                    target_sheet=wb_data.primary_sheet,
+                    record=cleaned,
+                )
+                updated_wb = self.manager.get_workbook_data(use_cache=False)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "status": "file_write_failure",
+                    "message": f"Failed to write record safely: {exc}",
+                    "field_errors": {},
+                }
+
+            return {
+                "ok": True,
+                "status": "inserted",
+                "message": (
+                    f"Record successfully added to '{wb_data.primary_sheet}' at Excel row {inserted_row}."
+                ),
+                "inserted_row": inserted_row,
+                "target_sheet": wb_data.primary_sheet,
+                "backup_created": backup_path.name,
+                "total_records": updated_wb.primary_record_count,
+                "total_scanned_records": updated_wb.total_scanned_records,
+                "record": cleaned,
+                "address_validation": addr_validation,
+                "duplicate_check": _serialize_duplicate_result(dup_result),
+            }

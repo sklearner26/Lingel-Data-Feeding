@@ -1,0 +1,1039 @@
+(() => {
+  const COLUMNS_ORDER = [
+    "Salutation",
+    "Customer",
+    "Address",
+    "Mob. No.",
+    "E-mail",
+    "Sales Person",
+    "Offer No.",
+    "Dealer",
+    "Remarks",
+    "Date",
+  ];
+
+  const state = {
+    workbookAvailable: false,
+    stagingToken: null,
+    addEntityKind: null,
+    map: null,
+    marker: null,
+  };
+
+  // Elements
+  const connStatus = document.getElementById("connStatus");
+  const gsheetStatus = document.getElementById("gsheetStatus");
+  const syncSheetBtn = document.getElementById("syncSheetBtn");
+  const workbookMeta = document.getElementById("workbookMeta");
+  const noWorkbookBanner = document.getElementById("noWorkbookBanner");
+  const downloadExcelBtn = document.getElementById("downloadExcelBtn");
+  const uploadExcelBtn = document.getElementById("uploadExcelBtn");
+  const excelUploadInput = document.getElementById("excelUploadInput");
+
+  const form = document.getElementById("quotationForm");
+  const salutationSel = document.getElementById("salutation");
+  const customerInput = document.getElementById("customer");
+  const addressInput = document.getElementById("address");
+  const mobileInput = document.getElementById("mobile");
+  const emailInput = document.getElementById("email");
+  const salesPersonHidden = document.getElementById("salesPerson");
+  const dealerHidden = document.getElementById("dealer");
+  const remarksInput = document.getElementById("remarks");
+  const datePicker = document.getElementById("datePicker");
+  const dateDisplayBadge = document.getElementById("dateDisplayBadge");
+
+  const checkBtn = document.getElementById("checkBtn");
+  const submitBtn = document.getElementById("submitBtn");
+  const resetBtn = document.getElementById("resetBtn");
+
+  const submissionBanner = document.getElementById("submissionBanner");
+  const emptyResultsState = document.getElementById("emptyResultsState");
+  const addressValidationPanel = document.getElementById("addressValidationPanel");
+  const addressValidationBody = document.getElementById("addressValidationBody");
+  const duplicatePanel = document.getElementById("duplicatePanel");
+  const duplicateSummary = document.getElementById("duplicateSummary");
+  const duplicateMatchesList = document.getElementById("duplicateMatchesList");
+  const manualReviewBox = document.getElementById("manualReviewBox");
+  const confirmManualReview = document.getElementById("confirmManualReview");
+  const confirmSubmitBtn = document.getElementById("confirmSubmitBtn");
+
+  // Upload modal
+  const uploadModal = document.getElementById("uploadModal");
+  const uploadPreviewBody = document.getElementById("uploadPreviewBody");
+  const cancelUploadBtn = document.getElementById("cancelUploadBtn");
+  const confirmUploadBtn = document.getElementById("confirmUploadBtn");
+
+  // Add entity modal
+  const addEntityModal = document.getElementById("addEntityModal");
+  const addEntityTitle = document.getElementById("addEntityTitle");
+  const addEntityLabel = document.getElementById("addEntityLabel");
+  const newEntityInput = document.getElementById("newEntityInput");
+  const addEntityError = document.getElementById("addEntityError");
+  const cancelEntityBtn = document.getElementById("cancelEntityBtn");
+  const saveEntityBtn = document.getElementById("saveEntityBtn");
+
+  // Map elements
+  const locateMapBtn = document.getElementById("locateMapBtn");
+  const mapDrawer = document.getElementById("mapDrawer");
+  const mapSearchInput = document.getElementById("mapSearchInput");
+  const mapSearchBtn = document.getElementById("mapSearchBtn");
+  const closeMapBtn = document.getElementById("closeMapBtn");
+  const mapStatus = document.getElementById("mapStatus");
+  const mapCandidates = document.getElementById("mapCandidates");
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function isoToDDMMYYYY(iso) {
+    if (!iso || !iso.includes("-")) return "--";
+    const [y, m, d] = iso.split("-");
+    return `${d}-${m}-${y}`;
+  }
+
+  function setTodayDate() {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    datePicker.value = `${y}-${m}-${d}`;
+    dateDisplayBadge.textContent = `${d}-${m}-${y}`;
+  }
+
+  datePicker.addEventListener("change", () => {
+    dateDisplayBadge.textContent = isoToDDMMYYYY(datePicker.value);
+  });
+
+  function populateSelect(selectEl, items, placeholder, preserveValue = true) {
+    const prev = preserveValue ? selectEl.value : "";
+    selectEl.innerHTML = "";
+    const opt0 = document.createElement("option");
+    opt0.value = "";
+    opt0.textContent = placeholder;
+    selectEl.appendChild(opt0);
+
+    for (const item of items) {
+      const opt = document.createElement("option");
+      opt.value = item;
+      opt.textContent = item;
+      selectEl.appendChild(opt);
+    }
+    if (prev && items.includes(prev)) {
+      selectEl.value = prev;
+    }
+  }
+
+  function createSearchableCombo({
+    searchInput,
+    hiddenInput,
+    listEl,
+    clearBtn,
+    toggleBtn,
+    entityLabel,
+    emptyText,
+  }) {
+    let items = [];
+    let filtered = [];
+    let activeIndex = -1;
+    let showingFullList = false;
+
+    function updateClearBtn() {
+      if (searchInput.value.length > 0 || hiddenInput.value) {
+        clearBtn.classList.remove("hidden");
+      } else {
+        clearBtn.classList.add("hidden");
+      }
+    }
+
+    function escapeRegex(str) {
+      return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+
+    function highlightMatch(text, query) {
+      const tokens = (query || "")
+        .trim()
+        .toLowerCase()
+        .split(/\s+/)
+        .filter(Boolean);
+      if (tokens.length === 0) return escapeHtml(text);
+      const pattern = new RegExp(`(${tokens.map(escapeRegex).join("|")})`, "gi");
+      return escapeHtml(text).replace(pattern, "<mark>$1</mark>");
+    }
+
+    function filterItems(rawQuery) {
+      if (!rawQuery || rawQuery.length === 0) return [];
+      const q = rawQuery.trim().toLowerCase();
+      // If user pressed spacebar first, immediately show names ready to select
+      if (!q) return items.slice();
+
+      const queryWords = q.split(/\s+/).filter(Boolean);
+      const scored = [];
+
+      for (const item of items) {
+        const low = item.toLowerCase();
+        const words = low.split(/[\s.,/()-]+/).filter(Boolean);
+
+        let rank = 99;
+        if (low.startsWith(q)) {
+          rank = 1;
+        } else if (words.some((w) => w.startsWith(q))) {
+          rank = 2;
+        } else if (
+          queryWords.length > 1 &&
+          queryWords.every((qw) => words.some((w) => w.startsWith(qw)) || low.includes(qw))
+        ) {
+          rank = 3;
+        } else if (low.includes(q)) {
+          rank = 4;
+        }
+
+        if (rank < 99) {
+          scored.push({ item, rank });
+        }
+      }
+
+      scored.sort((a, b) => a.rank - b.rank || a.item.localeCompare(b.item));
+      return scored.map((entry) => entry.item);
+    }
+
+    function openList(forceAll = false) {
+      showingFullList = forceAll;
+      const raw = searchInput.value;
+      if (!forceAll && raw.length === 0) {
+        closeList();
+        return;
+      }
+      filtered = forceAll ? items.slice() : filterItems(raw);
+      if (forceAll && hiddenInput.value && filtered.includes(hiddenInput.value)) {
+        activeIndex = filtered.indexOf(hiddenInput.value);
+      } else {
+        activeIndex = filtered.length > 0 ? 0 : -1;
+      }
+      renderList(forceAll ? "" : raw, forceAll);
+      listEl.classList.remove("hidden");
+      searchInput.setAttribute("aria-expanded", "true");
+      toggleBtn.setAttribute("aria-expanded", "true");
+    }
+
+    function closeList() {
+      showingFullList = false;
+      listEl.classList.add("hidden");
+      searchInput.setAttribute("aria-expanded", "false");
+      toggleBtn.setAttribute("aria-expanded", "false");
+      activeIndex = -1;
+    }
+
+    function renderList(query, isFull = false) {
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<li class="combo-empty">${escapeHtml(emptyText)}</li>`;
+        return;
+      }
+      const headerLabel = isFull
+        ? `All ${entityLabel} (${filtered.length})`
+        : `${filtered.length} matching ${entityLabel}`;
+      const headerHtml = `<li class="combo-meta" aria-hidden="true">${escapeHtml(headerLabel)}</li>`;
+      const optionsHtml = filtered
+        .map((item, idx) => {
+          const isSelected = item === hiddenInput.value;
+          const isActive = idx === activeIndex;
+          const cls = ["combo-option", isSelected ? "selected" : "", isActive ? "active" : ""]
+            .filter(Boolean)
+            .join(" ");
+          return `<li class="${cls}" role="option" data-combo-idx="${idx}">${highlightMatch(item, query)}</li>`;
+        })
+        .join("");
+
+      listEl.innerHTML = headerHtml + optionsHtml;
+
+      const activeEl = listEl.querySelector(".combo-option.active");
+      if (activeEl) {
+        activeEl.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function selectValue(val) {
+      hiddenInput.value = val || "";
+      searchInput.value = val || "";
+      updateClearBtn();
+      closeList();
+    }
+
+    // Use mousedown so selection happens before input blur fires
+    listEl.addEventListener("mousedown", (e) => {
+      const li = e.target.closest("[data-combo-idx]");
+      if (!li) return;
+      e.preventDefault();
+      const idx = Number(li.getAttribute("data-combo-idx"));
+      if (filtered[idx] !== undefined) {
+        selectValue(filtered[idx]);
+      }
+    });
+
+    // Prevent input blur before toggle button handles click
+    toggleBtn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+    });
+
+    toggleBtn.addEventListener("click", () => {
+      const isOpen = !listEl.classList.contains("hidden");
+      if (isOpen && showingFullList) {
+        closeList();
+      } else {
+        searchInput.focus();
+        openList(true);
+      }
+    });
+
+    searchInput.addEventListener("focus", () => {
+      if (searchInput.value.length > 0 && searchInput.value !== hiddenInput.value) {
+        openList(false);
+      }
+    });
+
+    searchInput.addEventListener("input", () => {
+      const typed = searchInput.value.trim();
+      const exact = items.find((item) => item.toLowerCase() === typed.toLowerCase());
+      hiddenInput.value = exact || "";
+      updateClearBtn();
+      if (searchInput.value.length > 0) {
+        openList(false);
+      } else {
+        closeList();
+      }
+    });
+
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (listEl.classList.contains("hidden")) {
+          openList(searchInput.value.length === 0);
+        } else if (filtered.length > 0) {
+          activeIndex = (activeIndex + 1) % filtered.length;
+          renderList(showingFullList ? "" : searchInput.value, showingFullList);
+        }
+      } else if (e.key === "ArrowUp") {
+        if (!listEl.classList.contains("hidden") && filtered.length > 0) {
+          e.preventDefault();
+          activeIndex = (activeIndex - 1 + filtered.length) % filtered.length;
+          renderList(showingFullList ? "" : searchInput.value, showingFullList);
+        }
+      } else if (e.key === "Enter") {
+        if (!listEl.classList.contains("hidden") && activeIndex >= 0 && filtered[activeIndex]) {
+          e.preventDefault();
+          selectValue(filtered[activeIndex]);
+        }
+      } else if (e.key === "Escape") {
+        closeList();
+      }
+    });
+
+    searchInput.addEventListener("blur", () => {
+      setTimeout(() => {
+        closeList();
+        const typed = searchInput.value.trim();
+        if (!typed) {
+          hiddenInput.value = "";
+          searchInput.value = "";
+        } else {
+          const exact = items.find((item) => item.toLowerCase() === typed.toLowerCase());
+          if (exact) {
+            hiddenInput.value = exact;
+            searchInput.value = exact;
+          }
+        }
+        updateClearBtn();
+      }, 120);
+    });
+
+    clearBtn.addEventListener("click", () => {
+      selectValue("");
+      searchInput.focus();
+    });
+
+    return {
+      setItems(newItems, preserve = true) {
+        const prev = preserve ? hiddenInput.value : "";
+        items = Array.isArray(newItems) ? newItems.slice() : [];
+        if (prev && items.includes(prev)) {
+          hiddenInput.value = prev;
+          searchInput.value = prev;
+        } else if (!preserve) {
+          hiddenInput.value = "";
+          searchInput.value = "";
+        }
+        updateClearBtn();
+      },
+      setValue(val) {
+        selectValue(val || "");
+      },
+      getValue() {
+        return hiddenInput.value;
+      },
+      getTypedText() {
+        return searchInput.value.trim();
+      },
+    };
+  }
+
+  const salesPersonCombo = createSearchableCombo({
+    searchInput: document.getElementById("salesPersonSearch"),
+    hiddenInput: salesPersonHidden,
+    listEl: document.getElementById("salesPersonList"),
+    clearBtn: document.getElementById("salesPersonClear"),
+    toggleBtn: document.getElementById("salesPersonToggle"),
+    entityLabel: "Sales Persons",
+    emptyText: "No matching Sales Person found — click '+ Add New' to add.",
+  });
+
+  const dealerCombo = createSearchableCombo({
+    searchInput: document.getElementById("dealerSearch"),
+    hiddenInput: dealerHidden,
+    listEl: document.getElementById("dealerList"),
+    clearBtn: document.getElementById("dealerClear"),
+    toggleBtn: document.getElementById("dealerToggle"),
+    entityLabel: "Dealers",
+    emptyText: "No matching Dealer found — click '+ Add New' to add.",
+  });
+
+  function updateGoogleSheetPill(gs) {
+    if (!gs || !gs.configured) {
+      gsheetStatus.classList.add("hidden");
+      syncSheetBtn.classList.add("hidden");
+      return;
+    }
+    syncSheetBtn.classList.remove("hidden");
+    gsheetStatus.classList.remove("hidden");
+    if (gs.connected) {
+      gsheetStatus.className = "badge badge-ok";
+      gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows`;
+      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"} (read-only duplicate source)`;
+    } else {
+      gsheetStatus.className = "badge badge-warn";
+      gsheetStatus.textContent = "Google Sheet Offline";
+      gsheetStatus.title = gs.error || "Could not reach Google Sheet";
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      state.workbookAvailable = Boolean(data.workbook_available);
+
+      populateSelect(salutationSel, data.salutations || [], "-- Select --");
+      if (!salutationSel.value && (data.salutations || []).includes("Mr.")) {
+        salutationSel.value = "Mr.";
+      }
+      salesPersonCombo.setItems(data.sales_persons || []);
+      dealerCombo.setItems(data.dealers || []);
+      updateGoogleSheetPill(data.google_sheet);
+
+      if (state.workbookAvailable) {
+        connStatus.className = "badge badge-ok";
+        connStatus.textContent = "Workbook Connected";
+        workbookMeta.textContent = `${data.workbook_name} | Sheet: ${data.primary_sheet} | ${data.total_records.toLocaleString()} records (${data.total_scanned_records.toLocaleString()} Excel scanned)`;
+        noWorkbookBanner.classList.add("hidden");
+        downloadExcelBtn.classList.remove("hidden");
+      } else {
+        connStatus.className = "badge badge-danger";
+        connStatus.textContent = "No Excel Workbook";
+        workbookMeta.textContent = data.google_sheet?.connected
+          ? "Duplicate check active via Google Sheet; upload .xlsx to save"
+          : "Upload an .xlsx workbook to start";
+        noWorkbookBanner.classList.remove("hidden");
+        downloadExcelBtn.classList.add("hidden");
+      }
+    } catch (err) {
+      connStatus.className = "badge badge-danger";
+      connStatus.textContent = "Server Error";
+      workbookMeta.textContent = err.message;
+    }
+  }
+
+  function clearFieldErrors() {
+    document.querySelectorAll(".field-error").forEach((el) => {
+      el.textContent = "";
+    });
+  }
+
+  function showFieldErrors(errors) {
+    clearFieldErrors();
+    for (const [k, msg] of Object.entries(errors || {})) {
+      const el = document.getElementById(`err-${k}`);
+      if (el) el.textContent = msg;
+    }
+  }
+
+  function showBanner(type, html) {
+    submissionBanner.className = `status-banner alert-${type}`;
+    submissionBanner.innerHTML = html;
+    submissionBanner.classList.remove("hidden");
+  }
+
+  function hideBanner() {
+    submissionBanner.classList.add("hidden");
+  }
+
+  function getPayload(confirmReview = false) {
+    return {
+      salutation: salutationSel.value,
+      customer: customerInput.value,
+      address: addressInput.value,
+      mobile: mobileInput.value,
+      email: emailInput.value,
+      sales_person: salesPersonCombo.getValue() || salesPersonCombo.getTypedText(),
+      dealer: dealerCombo.getValue() || dealerCombo.getTypedText(),
+      remarks: remarksInput.value,
+      date: isoToDDMMYYYY(datePicker.value),
+      confirm_manual_review: confirmReview,
+    };
+  }
+
+  function renderRecordTable(record) {
+    const rowsHtml = COLUMNS_ORDER.map((col) => {
+      const val = record[col];
+      const disp = val ? escapeHtml(val) : '<span style="color:#94a3b8">Blank</span>';
+      return `<tr><th>${escapeHtml(col)}</th><td>${disp}</td></tr>`;
+    }).join("");
+    return `<table class="record-table"><tbody>${rowsHtml}</tbody></table>`;
+  }
+
+  function renderAddressValidation(av) {
+    if (!av) {
+      addressValidationPanel.classList.add("hidden");
+      return;
+    }
+    addressValidationPanel.classList.remove("hidden");
+
+    const chips = [];
+    if (av.detected_city) chips.push(`<span class="badge badge-ok">City: ${escapeHtml(av.detected_city)}</span>`);
+    if (av.detected_state) chips.push(`<span class="badge badge-ok">State: ${escapeHtml(av.detected_state)}</span>`);
+    if (av.detected_pin) {
+      chips.push(
+        `<span class="badge ${av.pin_valid ? "badge-ok" : "badge-danger"}">PIN: ${escapeHtml(av.detected_pin)}</span>`
+      );
+    }
+
+    let html = `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">${chips.join("")}</div>`;
+
+    if (av.missing_components && av.missing_components.length > 0) {
+      html += `<p style="margin:4px 0;"><strong>Missing / Recommended Components:</strong> ${av.missing_components.map(escapeHtml).join(", ")}</p>`;
+    }
+    if (av.warnings && av.warnings.length > 0) {
+      html += `<ul style="margin:4px 0 8px 18px;color:#92400e;">${av.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`;
+    }
+    if (av.spelling_suggestions && av.spelling_suggestions.length > 0 && av.suggested_address) {
+      const sugList = av.spelling_suggestions
+        .map((s) => `<code>${escapeHtml(s.original)}</code> &rarr; <code>${escapeHtml(s.suggested)}</code> (${s.confidence}%)`)
+        .join(", ");
+      html += `
+        <div class="alert alert-info" style="margin-top:8px;">
+          <div><strong>Spelling Suggestion:</strong> ${sugList}</div>
+          <div style="margin-top:4px;">Suggested: <em>${escapeHtml(av.suggested_address)}</em></div>
+          <button type="button" id="applySuggestedAddrBtn" class="btn btn-secondary btn-sm" style="margin-top:6px;">
+            Apply Suggested Correction
+          </button>
+        </div>
+      `;
+    }
+    html += `<div style="font-size:11.5px;color:#64748b;">${escapeHtml(av.notice)}</div>`;
+    addressValidationBody.innerHTML = html;
+
+    const applyBtn = document.getElementById("applySuggestedAddrBtn");
+    if (applyBtn) {
+      applyBtn.addEventListener("click", () => {
+        addressInput.value = av.suggested_address;
+        runCheck();
+      });
+    }
+  }
+
+  function renderDuplicateCheck(dup) {
+    if (!dup) {
+      duplicatePanel.classList.add("hidden");
+      return;
+    }
+    duplicatePanel.classList.remove("hidden");
+    manualReviewBox.classList.add("hidden");
+    confirmManualReview.checked = false;
+    confirmSubmitBtn.disabled = true;
+
+    let badgeHtml = `<span class="badge badge-ok">Clear</span>`;
+    if (dup.status === "mobile_duplicate" || dup.status === "address_duplicate") {
+      badgeHtml = `<span class="badge badge-danger">Duplicate Blocked</span>`;
+    } else if (dup.status === "ownership_conflict") {
+      badgeHtml = `<span class="badge badge-warn">Area Ownership Conflict</span>`;
+    } else if (dup.status === "possible_duplicate") {
+      badgeHtml = `<span class="badge badge-warn">Possible Duplicate / Variation</span>`;
+    }
+
+    duplicateSummary.innerHTML = `<div style="margin-bottom:8px;">${badgeHtml} <span style="margin-left:6px;">${escapeHtml(dup.summary)}</span></div>`;
+
+    if (dup.requires_manual_review) {
+      manualReviewBox.classList.remove("hidden");
+    }
+
+    const cards = [];
+
+    for (const m of dup.mobile_matches || []) {
+      cards.push(`
+        <div class="match-card">
+          <div class="match-card-head">
+            <span>Mobile Match: ${escapeHtml(m.matched_mobile)}</span>
+            <span>Sheet: ${escapeHtml(m.sheet_name)} | Excel Row #${m.row_number}</span>
+          </div>
+          ${renderRecordTable(m.record)}
+        </div>
+      `);
+    }
+
+    for (const a of dup.address_matches || []) {
+      const label = a.same_sales_person
+        ? "Address Duplicate (Same Sales Person)"
+        : "Area Ownership Conflict (Different Sales Person)";
+      cards.push(`
+        <div class="match-card">
+          <div class="match-card-head">
+            <span>${label} — ${a.similarity_score}% Match</span>
+            <span>Sheet: ${escapeHtml(a.sheet_name)} | Excel Row #${a.row_number}</span>
+          </div>
+          <div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
+            <strong>Existing Sales Person:</strong> ${escapeHtml(a.existing_sales_person)} |
+            <strong>Submitted Sales Person:</strong> ${escapeHtml(a.submitted_sales_person)}
+            ${a.matching_components && a.matching_components.length ? `<br/><strong>Matching Components:</strong> ${a.matching_components.map(escapeHtml).join(" | ")}` : ""}
+          </div>
+          ${renderRecordTable(a.record)}
+        </div>
+      `);
+    }
+
+    for (const s of dup.suspicious_matches || []) {
+      cards.push(`
+        <div class="match-card">
+          <div class="match-card-head">
+            <span>Flagged Variation: ${escapeHtml(s.reason)}</span>
+            <span>Sheet: ${escapeHtml(s.sheet_name)} | Excel Row #${s.row_number}</span>
+          </div>
+          ${renderRecordTable(s.record)}
+        </div>
+      `);
+    }
+
+    duplicateMatchesList.innerHTML = cards.join("");
+  }
+
+  async function runCheck() {
+    clearFieldErrors();
+    hideBanner();
+    checkBtn.disabled = true;
+    try {
+      const res = await fetch("/api/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getPayload(false)),
+      });
+      const data = await res.json();
+      emptyResultsState.classList.add("hidden");
+
+      if (data.status === "workbook_unavailable") {
+        showBanner("warning", `<strong>Workbook Unavailable:</strong> ${escapeHtml(data.message)}`);
+        return;
+      }
+
+      showFieldErrors(data.field_errors);
+      renderAddressValidation(data.address_validation);
+      renderDuplicateCheck(data.duplicate_check);
+
+      if (Object.keys(data.field_errors || {}).length > 0) {
+        if (data.field_errors.mobile) {
+          showBanner("danger", `<strong>Invalid Mobile:</strong> ${escapeHtml(data.field_errors.mobile)}`);
+        } else if (data.field_errors.address) {
+          showBanner("danger", `<strong>Invalid Address:</strong> ${escapeHtml(data.field_errors.address)}`);
+        } else {
+          showBanner("danger", "<strong>Validation Error:</strong> Please correct the highlighted fields.");
+        }
+      } else if (data.duplicate_check?.status === "mobile_duplicate" || data.duplicate_check?.status === "address_duplicate") {
+        showBanner("danger", `<strong>Duplicate Blocked:</strong> ${escapeHtml(data.duplicate_check.summary)}`);
+      } else if (data.duplicate_check?.status === "ownership_conflict") {
+        showBanner("warning", `<strong>Ownership Conflict:</strong> ${escapeHtml(data.duplicate_check.summary)}`);
+      } else if (data.duplicate_check?.status === "possible_duplicate") {
+        showBanner("warning", `<strong>Manual Review Required:</strong> ${escapeHtml(data.duplicate_check.summary)}`);
+      } else {
+        showBanner("success", "<strong>Ready to Save:</strong> Validation passed and no duplicates were found.");
+      }
+    } catch (err) {
+      showBanner("danger", `<strong>Check Failed:</strong> ${escapeHtml(err.message)}`);
+    } finally {
+      checkBtn.disabled = false;
+    }
+  }
+
+  async function submitRecord(confirmReview = false) {
+    clearFieldErrors();
+    hideBanner();
+    submitBtn.disabled = true;
+    confirmSubmitBtn.disabled = true;
+    try {
+      const res = await fetch("/api/submit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getPayload(confirmReview)),
+      });
+      const data = await res.json();
+      emptyResultsState.classList.add("hidden");
+      showFieldErrors(data.field_errors);
+      renderAddressValidation(data.address_validation);
+      renderDuplicateCheck(data.duplicate_check);
+
+      if (data.ok && data.status === "inserted") {
+        showBanner(
+          "success",
+          `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)} (Backup: <code>${escapeHtml(data.backup_created)}</code>)`
+        );
+        await refreshStatus();
+      } else if (data.status === "workbook_unavailable") {
+        showBanner("warning", `<strong>Workbook Unavailable:</strong> ${escapeHtml(data.message)}`);
+      } else if (data.status === "file_write_failure") {
+        showBanner("danger", `<strong>File Write Failure:</strong> ${escapeHtml(data.message)}`);
+      } else if (data.status === "ownership_conflict" || data.status === "possible_duplicate") {
+        showBanner("warning", `<strong>Review Required:</strong> ${escapeHtml(data.message)}`);
+      } else {
+        showBanner("danger", `<strong>Submission Blocked:</strong> ${escapeHtml(data.message || "Check validation errors.")}`);
+      }
+    } catch (err) {
+      showBanner("danger", `<strong>Submission Error:</strong> ${escapeHtml(err.message)}`);
+    } finally {
+      submitBtn.disabled = false;
+      confirmSubmitBtn.disabled = !confirmManualReview.checked;
+    }
+  }
+
+  checkBtn.addEventListener("click", runCheck);
+  submitBtn.addEventListener("click", () => {
+    submitRecord(false);
+  });
+
+  // Never trigger Save Record on Enter key inside any input/field
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+  });
+  form.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.tagName !== "TEXTAREA") {
+      e.preventDefault();
+    }
+  });
+
+  syncSheetBtn.addEventListener("click", async () => {
+    syncSheetBtn.disabled = true;
+    const origText = syncSheetBtn.textContent;
+    syncSheetBtn.textContent = "Syncing...";
+    try {
+      const res = await fetch("/api/sheets/refresh", { method: "POST" });
+      const data = await res.json();
+      if (res.ok && data.google_sheet) {
+        updateGoogleSheetPill(data.google_sheet);
+        showBanner(
+          data.google_sheet.connected ? "success" : "warning",
+          data.google_sheet.connected
+            ? `<strong>Google Sheet Synced:</strong> Loaded ${data.google_sheet.total_records.toLocaleString()} records for duplicate detection.`
+            : `<strong>Google Sheet Offline:</strong> ${escapeHtml(data.google_sheet.error || "Could not refresh.")}`
+        );
+      }
+    } catch (err) {
+      showBanner("warning", `<strong>Google Sheet Sync Failed:</strong> ${escapeHtml(err.message)}`);
+    } finally {
+      syncSheetBtn.disabled = false;
+      syncSheetBtn.textContent = origText;
+    }
+  });
+
+  confirmManualReview.addEventListener("change", () => {
+    confirmSubmitBtn.disabled = !confirmManualReview.checked;
+  });
+
+  confirmSubmitBtn.addEventListener("click", () => {
+    if (confirmManualReview.checked) {
+      submitRecord(true);
+    }
+  });
+
+  resetBtn.addEventListener("click", () => {
+    form.reset();
+    salesPersonCombo.setValue("");
+    dealerCombo.setValue("");
+    clearFieldErrors();
+    hideBanner();
+    setTodayDate();
+    if (Array.from(salutationSel.options).some((o) => o.value === "Mr.")) {
+      salutationSel.value = "Mr.";
+    }
+    addressValidationPanel.classList.add("hidden");
+    duplicatePanel.classList.add("hidden");
+    emptyResultsState.classList.remove("hidden");
+  });
+
+  // Excel Upload & Confirmation
+  uploadExcelBtn.addEventListener("click", () => {
+    excelUploadInput.value = "";
+    excelUploadInput.click();
+  });
+
+  excelUploadInput.addEventListener("change", async () => {
+    const file = excelUploadInput.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+
+    uploadPreviewBody.innerHTML = "Inspecting Excel workbook...";
+    confirmUploadBtn.disabled = true;
+    uploadModal.classList.remove("hidden");
+
+    try {
+      const res = await fetch("/api/upload/inspect", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        uploadPreviewBody.innerHTML = `<div class="alert alert-danger">${escapeHtml(data.detail || "Invalid workbook")}</div>`;
+        return;
+      }
+
+      state.stagingToken = data.staging_token;
+      confirmUploadBtn.disabled = false;
+
+      const replaceWarn = data.will_replace_existing
+        ? `<div class="alert alert-warning">Confirming will replace the active workbook (<code>${escapeHtml(data.existing_filename)}</code>). A safety backup will be created automatically.</div>`
+        : "";
+
+      uploadPreviewBody.innerHTML = `
+        ${replaceWarn}
+        <p><strong>File:</strong> ${escapeHtml(data.filename)}</p>
+        <p><strong>Primary Worksheet:</strong> ${escapeHtml(data.primary_sheet)} (${data.record_count.toLocaleString()} records; ${data.total_scanned_records.toLocaleString()} total across sheets)</p>
+        <p><strong>Detected Headers:</strong> ${data.detected_headers.map((h) => `<code>${escapeHtml(h || "(Blank)")}</code>`).join(", ")}</p>
+        <p><strong>Sales Persons (${data.sales_persons.length}):</strong></p>
+        <div class="pill-list">${data.sales_persons.map((s) => `<span class="pill-item">${escapeHtml(s)}</span>`).join("")}</div>
+        <p style="margin-top:10px;"><strong>Dealers (${data.dealers.length}):</strong></p>
+        <div class="pill-list">${data.dealers.map((d) => `<span class="pill-item">${escapeHtml(d)}</span>`).join("")}</div>
+      `;
+    } catch (err) {
+      uploadPreviewBody.innerHTML = `<div class="alert alert-danger">${escapeHtml(err.message)}</div>`;
+    }
+  });
+
+  cancelUploadBtn.addEventListener("click", () => {
+    state.stagingToken = null;
+    uploadModal.classList.add("hidden");
+  });
+
+  confirmUploadBtn.addEventListener("click", async () => {
+    if (!state.stagingToken) return;
+    confirmUploadBtn.disabled = true;
+    try {
+      const res = await fetch("/api/upload/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ staging_token: state.stagingToken }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.detail || "Failed to activate workbook.");
+        return;
+      }
+      uploadModal.classList.add("hidden");
+      state.stagingToken = null;
+      await refreshStatus();
+      showBanner("success", `<strong>Workbook Activated:</strong> ${escapeHtml(data.message)}`);
+    } finally {
+      confirmUploadBtn.disabled = false;
+    }
+  });
+
+  // Add New Sales Person / Dealer Modal
+  document.querySelectorAll("[data-add-entity]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.addEntityKind = btn.getAttribute("data-add-entity");
+      const label = state.addEntityKind === "sales_person" ? "New Sales Person Name" : "New Dealer Name";
+      addEntityTitle.textContent = `Add ${label}`;
+      addEntityLabel.textContent = label;
+      const prefill =
+        state.addEntityKind === "sales_person"
+          ? (salesPersonCombo.getValue() ? "" : salesPersonCombo.getTypedText())
+          : (dealerCombo.getValue() ? "" : dealerCombo.getTypedText());
+      newEntityInput.value = prefill;
+      addEntityError.textContent = "";
+      addEntityModal.classList.remove("hidden");
+      newEntityInput.focus();
+    });
+  });
+
+  cancelEntityBtn.addEventListener("click", () => {
+    addEntityModal.classList.add("hidden");
+  });
+
+  saveEntityBtn.addEventListener("click", async () => {
+    addEntityError.textContent = "";
+    const name = newEntityInput.value.trim();
+    if (!name) {
+      addEntityError.textContent = "Please enter a name.";
+      return;
+    }
+    try {
+      const res = await fetch("/api/catalog/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: state.addEntityKind, name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        addEntityError.textContent = data.detail || "Could not add entry.";
+        return;
+      }
+      salesPersonCombo.setItems(data.sales_persons);
+      dealerCombo.setItems(data.dealers);
+      if (state.addEntityKind === "sales_person") {
+        salesPersonCombo.setValue(data.added);
+      } else {
+        dealerCombo.setValue(data.added);
+      }
+      addEntityModal.classList.add("hidden");
+    } catch (err) {
+      addEntityError.textContent = err.message;
+    }
+  });
+
+  // Interactive Geolocation & Map Feature
+  function ensureMapInitialized() {
+    if (state.map || typeof L === "undefined") return;
+    // Default centered on India
+    state.map = L.map("leafletMap").setView([22.9734, 78.6569], 5);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors",
+    }).addTo(state.map);
+
+    state.map.on("click", async (e) => {
+      const { lat, lng } = e.latlng;
+      placeMarker(lat, lng);
+      mapStatus.textContent = "Resolving address from pinned map location...";
+      const res = await fetch(`/api/geocode/reverse?lat=${lat}&lon=${lng}`);
+      const data = await res.json();
+      if (data.result) {
+        renderMapCandidates([data.result]);
+        mapStatus.textContent = data.message;
+      } else {
+        mapStatus.textContent = data.message || "Could not resolve location.";
+      }
+    });
+  }
+
+  function placeMarker(lat, lon) {
+    if (!state.map) return;
+    if (state.marker) {
+      state.marker.setLatLng([lat, lon]);
+    } else {
+      state.marker = L.marker([lat, lon], { draggable: true }).addTo(state.map);
+      state.marker.on("dragend", async () => {
+        const pos = state.marker.getLatLng();
+        const res = await fetch(`/api/geocode/reverse?lat=${pos.lat}&lon=${pos.lng}`);
+        const data = await res.json();
+        if (data.result) {
+          renderMapCandidates([data.result]);
+          mapStatus.textContent = "Updated location from dragged pin.";
+        }
+      });
+    }
+    state.map.setView([lat, lon], 15);
+  }
+
+  function renderMapCandidates(results) {
+    if (!results || results.length === 0) {
+      mapCandidates.innerHTML = "";
+      return;
+    }
+    mapCandidates.innerHTML = results
+      .map(
+        (r, idx) => `
+      <div class="map-candidate">
+        <div>
+          <span class="badge badge-neutral">${escapeHtml(r.accuracy)}</span>
+          <div style="margin-top:4px;"><strong>${escapeHtml(r.formatted_address)}</strong></div>
+          <div style="font-size:11.5px;color:#64748b;">${escapeHtml(r.display_name)}</div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-pin-idx="${idx}">Pin</button>
+          <button type="button" class="btn btn-primary btn-sm" data-use-idx="${idx}">Use Address</button>
+        </div>
+      </div>
+    `
+      )
+      .join("");
+
+    mapCandidates.querySelectorAll("[data-pin-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = results[Number(btn.getAttribute("data-pin-idx"))];
+        placeMarker(item.lat, item.lon);
+      });
+    });
+
+    mapCandidates.querySelectorAll("[data-use-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = results[Number(btn.getAttribute("data-use-idx"))];
+        addressInput.value = item.formatted_address;
+        placeMarker(item.lat, item.lon);
+        runCheck();
+      });
+    });
+  }
+
+  async function searchMap() {
+    const q = mapSearchInput.value.trim();
+    if (!q) return;
+    mapStatus.textContent = "Searching OpenStreetMap...";
+    mapCandidates.innerHTML = "";
+    try {
+      const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      mapStatus.textContent = data.message;
+      if (data.results && data.results.length > 0) {
+        placeMarker(data.results[0].lat, data.results[0].lon);
+        renderMapCandidates(data.results);
+      }
+    } catch (err) {
+      mapStatus.textContent = `Map search failed: ${err.message}. Core offline validation remains available.`;
+    }
+  }
+
+  locateMapBtn.addEventListener("click", () => {
+    mapDrawer.classList.toggle("hidden");
+    if (!mapDrawer.classList.contains("hidden")) {
+      if (typeof L === "undefined") {
+        mapStatus.textContent = "Map library could not load (offline mode). Offline address validation still works.";
+      } else {
+        ensureMapInitialized();
+        setTimeout(() => state.map && state.map.invalidateSize(), 100);
+      }
+      if (!mapSearchInput.value && addressInput.value.trim()) {
+        mapSearchInput.value = addressInput.value.trim();
+        searchMap();
+      }
+    }
+  });
+
+  closeMapBtn.addEventListener("click", () => {
+    mapDrawer.classList.add("hidden");
+  });
+
+  mapSearchBtn.addEventListener("click", searchMap);
+  mapSearchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      searchMap();
+    }
+  });
+
+  // Init
+  setTodayDate();
+  refreshStatus();
+})();

@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Quotation Data Feeding</title>
+  <link rel="stylesheet" href="/static/style.css?v=6" />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    crossorigin=""
+  />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SQ</div>
+        <div>
+          <h1>Smart Quotation Data Feeding</h1>
+          <p class="subtitle">Customer quotation entry, address verification &amp; duplicate detection</p>
+        </div>
+      </div>
+
+      <div class="workbook-controls">
+        <div class="status-pills">
+          <span id="connStatus" class="badge badge-neutral">Checking workbook...</span>
+          <span id="gsheetStatus" class="badge badge-neutral hidden">Google Sheet...</span>
+          <span id="workbookMeta" class="meta-text">Loading...</span>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="syncSheetBtn" class="btn btn-secondary hidden">Sync Google Sheet</button>
+          <input type="file" id="excelUploadInput" accept=".xlsx" hidden />
+          <button type="button" id="uploadExcelBtn" class="btn btn-secondary">Upload Excel</button>
+          <a id="downloadExcelBtn" href="/api/download" class="btn btn-primary" download>Download Updated Excel</a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-grid">
+    <!-- Empty / Upload Prompt Banner -->
+    <section id="noWorkbookBanner" class="alert alert-warning hidden">
+      <div>
+        <strong>Workbook Unavailable:</strong> No active Excel workbook was found on disk.
+        Please click <strong>Upload Excel</strong> to upload <code>Quotation Details-latest.xlsx</code>.
+      </div>
+    </section>
+
+    <!-- Left Column: Data Entry Form -->
+    <section class="card form-card">
+      <div class="card-header">
+        <div>
+          <h2>Customer Quotation Entry</h2>
+          <p class="card-subtitle">Enter details below to validate and append directly to Excel</p>
+        </div>
+        <span class="hint-text"><span class="req">*</span> Required</span>
+      </div>
+
+      <form id="quotationForm" novalidate>
+        <div class="form-section">
+          <div class="section-title">Customer &amp; Location</div>
+
+          <div class="form-row two-col-narrow">
+            <div class="form-group">
+              <label for="salutation">Salutation</label>
+              <select id="salutation" name="salutation"></select>
+            </div>
+            <div class="form-group">
+              <label for="customer">Customer Name <span class="req">*</span></label>
+              <input type="text" id="customer" name="customer" placeholder="e.g. Sumit Kumar" required />
+              <small class="field-error" id="err-customer"></small>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <div class="label-row">
+              <label for="address">Address <span class="req">*</span></label>
+              <button type="button" id="locateMapBtn" class="btn-link">Locate &amp; Verify on Map</button>
+            </div>
+            <textarea
+              id="address"
+              name="address"
+              rows="3"
+              placeholder="e.g. House No. 151, Sector 4, MDC, Panchkula, Haryana 134114"
+              required
+            ></textarea>
+            <small class="field-error" id="err-address"></small>
+
+            <!-- Interactive Geolocation Map Drawer -->
+            <div id="mapDrawer" class="map-drawer hidden">
+              <div class="map-toolbar">
+                <input type="text" id="mapSearchInput" placeholder="Search street, sector, city or PIN in India..." />
+                <button type="button" id="mapSearchBtn" class="btn btn-secondary btn-sm">Search</button>
+                <button type="button" id="closeMapBtn" class="btn btn-ghost btn-sm">Close</button>
+              </div>
+              <div id="mapStatus" class="map-status">Click "Search" or click on the map to pinpoint the exact location.</div>
+              <div id="leafletMap" class="leaflet-box"></div>
+              <div id="mapCandidates" class="map-candidates"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="section-title">Contact &amp; Assignment</div>
+
+          <div class="form-row two-col">
+            <div class="form-group">
+              <label for="mobile">Mob. No. (10 digits) <span class="req">*</span></label>
+              <input
+                type="tel"
+                id="mobile"
+                name="mobile"
+                maxlength="15"
+                placeholder="e.g. 9876141557"
+                required
+              />
+              <small class="field-error" id="err-mobile"></small>
+            </div>
+
+            <div class="form-group">
+              <label for="email">E-mail</label>
+              <input type="email" id="email" name="email" placeholder="Optional (e.g. name@example.com)" />
+              <small class="field-error" id="err-email"></small>
+            </div>
+          </div>
+
+          <div class="form-row two-col">
+            <div class="form-group">
+              <div class="label-row">
+                <label for="salesPersonSearch">Sales Person <span class="req">*</span></label>
+                <button type="button" class="btn-link" data-add-entity="sales_person">+ Add New</button>
+              </div>
+              <div class="combo-box" id="salesPersonCombo">
+                <div class="combo-input-wrap">
+                  <input
+                    type="text"
+                    id="salesPersonSearch"
+                    class="combo-input"
+                    placeholder="Start typing Sales Person name (e.g. Abhi)..."
+                    autocomplete="off"
+                    role="combobox"
+                    aria-expanded="false"
+                    aria-autocomplete="list"
+                    aria-controls="salesPersonList"
+                  />
+                  <button type="button" class="combo-clear hidden" id="salesPersonClear" title="Clear selection" aria-label="Clear Sales Person">&times;</button>
+                  <button type="button" class="combo-toggle" id="salesPersonToggle" title="Show all Sales Persons" aria-label="Show all Sales Persons">
+                    <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path d="M5.5 7.5L10 12l4.5-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
+                <input type="hidden" id="salesPerson" name="sales_person" required />
+                <ul class="combo-list hidden" id="salesPersonList" role="listbox"></ul>
+              </div>
+              <small class="field-error" id="err-sales_person"></small>
+            </div>
+
+            <div class="form-group">
+              <div class="label-row">
+                <label for="dealerSearch">Dealer</label>
+                <button type="button" class="btn-link" data-add-entity="dealer">+ Add New</button>
+              </div>
+              <div class="combo-box" id="dealerCombo">
+                <div class="combo-input-wrap">
+                  <input
+                    type="text"
+                    id="dealerSearch"
+                    class="combo-input"
+                    placeholder="Start typing Dealer name (optional)..."
+                    autocomplete="off"
+                    role="combobox"
+                    aria-expanded="false"
+                    aria-autocomplete="list"
+                    aria-controls="dealerList"
+                  />
+                  <button type="button" class="combo-clear hidden" id="dealerClear" title="Clear selection" aria-label="Clear Dealer">&times;</button>
+                  <button type="button" class="combo-toggle" id="dealerToggle" title="Show all Dealers" aria-label="Show all Dealers">
+                    <svg width="14" height="14" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                      <path d="M5.5 7.5L10 12l4.5-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </div>
+                <input type="hidden" id="dealer" name="dealer" />
+                <ul class="combo-list hidden" id="dealerList" role="listbox"></ul>
+              </div>
+              <small class="field-error" id="err-dealer"></small>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="section-title">Quotation Details</div>
+
+          <div class="form-row two-col">
+            <div class="form-group">
+              <label for="datePicker">Date (DD-MM-YYYY) <span class="req">*</span></label>
+              <div class="date-wrap">
+                <input type="date" id="datePicker" required />
+                <span id="dateDisplayBadge" class="date-badge">--</span>
+              </div>
+              <small class="field-error" id="err-date"></small>
+            </div>
+
+            <div class="form-group">
+              <label for="offerNo">Offer No.</label>
+              <input type="text" id="offerNo" value="Blank (auto-kept empty)" disabled />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="remarks">Remarks</label>
+            <input type="text" id="remarks" name="remarks" placeholder="Optional notes or quotation reference" />
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="button" id="checkBtn" class="btn btn-secondary">Validate &amp; Check</button>
+          <button type="button" id="submitBtn" class="btn btn-primary">Save Record to Excel</button>
+          <button type="button" id="resetBtn" class="btn btn-ghost">Reset</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Right Column: Validation, Duplicate Detection & Submission Results -->
+    <section class="card results-card">
+      <div class="card-header">
+        <div>
+          <h2>Validation &amp; Duplicate Results</h2>
+          <p class="card-subtitle">Priority duplicate screening and address quality check</p>
+        </div>
+      </div>
+
+      <div id="submissionBanner" class="status-banner hidden"></div>
+
+      <div id="emptyResultsState" class="empty-state">
+        <div class="empty-icon" aria-hidden="true">&#128269;</div>
+        <div class="empty-title">Ready to Validate</div>
+        <p class="empty-desc">
+          Fill in the customer quotation form and click <strong>Validate &amp; Check</strong> to run mobile matching, address similarity, area ownership checks, and address verification.
+        </p>
+      </div>
+
+      <!-- Address Validation Panel (separate from duplicate detection) -->
+      <div id="addressValidationPanel" class="sub-panel hidden">
+        <h3>Address Structure &amp; Spelling Check</h3>
+        <div id="addressValidationBody"></div>
+      </div>
+
+      <!-- Duplicate Detection Panel -->
+      <div id="duplicatePanel" class="sub-panel hidden">
+        <h3>Duplicate &amp; Ownership Check</h3>
+        <div id="duplicateSummary"></div>
+        <div id="manualReviewBox" class="manual-review-box hidden">
+          <label class="checkbox-row">
+            <input type="checkbox" id="confirmManualReview" />
+            <span>I have reviewed the existing record(s) above and confirm this is a distinct valid entry to insert.</span>
+          </label>
+          <button type="button" id="confirmSubmitBtn" class="btn btn-warning btn-sm" disabled>
+            Confirm Review &amp; Insert Record
+          </button>
+        </div>
+        <div id="duplicateMatchesList"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Upload Inspection & Confirmation Modal -->
+  <div id="uploadModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <h3>Confirm Excel Workbook Activation</h3>
+      <div id="uploadPreviewBody"></div>
+      <div class="modal-actions">
+        <button type="button" id="cancelUploadBtn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="confirmUploadBtn" class="btn btn-primary">Confirm &amp; Activate Workbook</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add New Sales Person / Dealer Modal -->
+  <div id="addEntityModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content modal-sm">
+      <h3 id="addEntityTitle">Add New Entry</h3>
+      <div class="form-group">
+        <label for="newEntityInput" id="addEntityLabel">Name</label>
+        <input type="text" id="newEntityInput" placeholder="Enter full name..." />
+        <small class="field-error" id="addEntityError"></small>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="cancelEntityBtn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="saveEntityBtn" class="btn btn-primary">Add to List</button>
+      </div>
+    </div>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    crossorigin=""
+  ></script>
+  <script src="/static/app.js?v=6"></script>
+</body>
+</html>

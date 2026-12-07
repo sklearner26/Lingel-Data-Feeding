@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: smart-quotation-feeding
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /health
+    disk:
+      name: quotation-data
+      mountPath: /data
+      sizeGB: 2
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATA_DIR
+        value: /data
+      - key: EXCEL_FILE_PATH
+        value: /data/Quotation Details-latest.xlsx
+      - key: MAX_UPLOAD_MB
+        value: "25"
+      - key: GOOGLE_SHEET_URL
+        value: https://docs.google.com/spreadsheets/d/1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk/edit?usp=sharing
+      - key: GOOGLE_CREDENTIALS_JSON
+        sync: false

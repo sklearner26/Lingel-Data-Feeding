@@ -1,0 +1,244 @@
+"""FastAPI application entrypoint for Smart Quotation Data Feeding."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+
+from backend.catalog import CANONICAL_DEALERS, CANONICAL_SALES_PERSONS, canonicalize_dealer, canonicalize_sales_person, is_dealer_name
+from backend.config import BASE_DIR, SALUTATION_OPTIONS
+from backend.excel.excel_reader import get_cached_workbook_data
+from backend.excel.workbook_manager import WorkbookManager
+from backend.services.geocode_service import reverse_geocode_location, search_address_location
+from backend.services.submission_service import SubmissionService
+from backend.sheets.google_sheets_reader import GoogleSheetsReader
+
+FRONTEND_DIR = BASE_DIR / "frontend"
+TEMPLATES = Jinja2Templates(directory=str(FRONTEND_DIR / "templates"))
+
+
+class QuotationPayload(BaseModel):
+    salutation: str | None = ""
+    customer: str = ""
+    address: str = ""
+    mobile: str = ""
+    email: str | None = ""
+    sales_person: str = ""
+    dealer: str | None = ""
+    remarks: str | None = ""
+    date: str = ""
+    confirm_manual_review: bool = False
+
+
+class ConfirmUploadPayload(BaseModel):
+    staging_token: str = Field(..., min_length=1)
+
+
+class AddCatalogPayload(BaseModel):
+    kind: str = Field(..., pattern="^(sales_person|dealer)$")
+    name: str = Field(..., min_length=1, max_length=120)
+
+
+def create_app(
+    manager: WorkbookManager | None = None,
+    sheets_reader: GoogleSheetsReader | None = None,
+) -> FastAPI:
+    app = FastAPI(
+        title="Smart Quotation Data Feeding",
+        description="Excel & Google Sheets duplicate detection with safe Excel appending.",
+        version="1.1.0",
+    )
+
+    wb_manager = manager or WorkbookManager()
+    # In default production/local startup (manager is None), auto-wire GoogleSheetsReader if configured.
+    # In isolated unit tests passing a custom manager, keep sheets_reader None unless explicitly passed.
+    gs_reader = sheets_reader if sheets_reader is not None else (GoogleSheetsReader() if manager is None else None)
+    submission_service = SubmissionService(wb_manager, sheets_reader=gs_reader)
+    app.state.workbook_manager = wb_manager
+    app.state.sheets_reader = gs_reader
+    app.state.submission_service = submission_service
+
+    static_dir = FRONTEND_DIR / "static"
+    if static_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index(request: Request):
+        return TEMPLATES.TemplateResponse(request, "index.html")
+
+    @app.get("/health")
+    async def health():
+        available = wb_manager.is_available()
+        info: dict[str, Any] = {
+            "status": "ok",
+            "workbook_available": available,
+            "workbook_name": wb_manager.active_path.name if available else None,
+        }
+        if available:
+            cached = get_cached_workbook_data(wb_manager.active_path)
+            if cached is not None:
+                info["primary_sheet"] = cached.primary_sheet
+                info["total_records"] = cached.primary_record_count
+        return info
+
+    def _gsheet_status(force_refresh: bool = False) -> dict[str, Any]:
+        if gs_reader is None or not gs_reader.is_configured():
+            return {
+                "configured": False,
+                "connected": False,
+                "spreadsheet_title": None,
+                "total_records": 0,
+                "sheets": [],
+                "error": None,
+            }
+        snap = gs_reader.fetch_snapshot(force_refresh=force_refresh)
+        return {
+            "configured": True,
+            "connected": snap.connected,
+            "spreadsheet_title": snap.spreadsheet_title,
+            "total_records": snap.total_records,
+            "sheets": snap.sheets_summary,
+            "error": snap.error,
+        }
+
+    @app.get("/api/status")
+    async def api_status():
+        gs_info = _gsheet_status(force_refresh=False)
+        if not wb_manager.is_available():
+            custom = wb_manager.load_custom_entities()
+            sales_set = {sp for sp in CANONICAL_SALES_PERSONS if sp and not is_dealer_name(sp)}
+            for sp in custom["sales_persons"]:
+                if sp and not is_dealer_name(sp):
+                    sales_set.add(canonicalize_sales_person(sp))
+            dealer_set = set(CANONICAL_DEALERS)
+            for d in custom["dealers"]:
+                if d:
+                    dealer_set.add(canonicalize_dealer(d))
+            return {
+                "workbook_available": False,
+                "workbook_name": wb_manager.active_path.name,
+                "primary_sheet": None,
+                "total_records": 0,
+                "total_scanned_records": 0,
+                "sheets": [],
+                "sales_persons": sorted(sales_set, key=str.lower),
+                "dealers": sorted(dealer_set, key=str.lower),
+                "salutations": list(SALUTATION_OPTIONS),
+                "google_sheet": gs_info,
+            }
+        try:
+            wb_data = wb_manager.get_workbook_data(use_cache=True)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to read workbook: {exc}") from exc
+
+        return {
+            "workbook_available": True,
+            "workbook_name": wb_manager.active_path.name,
+            "primary_sheet": wb_data.primary_sheet,
+            "total_records": wb_data.primary_record_count,
+            "total_scanned_records": wb_data.total_scanned_records,
+            "sheets": [
+                {
+                    "sheet_name": s.sheet_name,
+                    "record_count": s.record_count,
+                    "headers": s.raw_headers,
+                    "latest_date": s.latest_date,
+                }
+                for s in wb_data.sheets
+            ],
+            "sales_persons": wb_data.sales_persons,
+            "dealers": wb_data.dealers,
+            "salutations": wb_data.salutations,
+            "google_sheet": gs_info,
+        }
+
+    @app.post("/api/sheets/refresh")
+    async def refresh_google_sheet():
+        if gs_reader is None or not gs_reader.is_configured():
+            raise HTTPException(status_code=400, detail="Google Sheet is not configured.")
+        gs_info = _gsheet_status(force_refresh=True)
+        return {"ok": gs_info["connected"], "google_sheet": gs_info}
+
+    @app.post("/api/upload/inspect")
+    async def inspect_upload(file: UploadFile = File(...)):
+        content = await file.read()
+        try:
+            preview = wb_manager.stage_and_inspect_upload(file.filename or "", content)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid Excel workbook: {exc}") from exc
+        return preview
+
+    @app.post("/api/upload/confirm")
+    async def confirm_upload(payload: ConfirmUploadPayload):
+        try:
+            wb_data = wb_manager.confirm_staged_upload(payload.staging_token)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Could not activate workbook: {exc}") from exc
+        return {
+            "ok": True,
+            "message": f"Workbook '{wb_manager.active_path.name}' activated successfully.",
+            "primary_sheet": wb_data.primary_sheet,
+            "total_records": wb_data.primary_record_count,
+            "total_scanned_records": wb_data.total_scanned_records,
+            "sales_persons": wb_data.sales_persons,
+            "dealers": wb_data.dealers,
+            "salutations": wb_data.salutations,
+        }
+
+    @app.get("/api/download")
+    async def download_workbook():
+        if not wb_manager.is_available():
+            raise HTTPException(status_code=404, detail="No active Excel workbook available for download.")
+        return FileResponse(
+            path=str(wb_manager.active_path),
+            filename=wb_manager.active_path.name,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+
+    @app.post("/api/catalog/add")
+    async def add_catalog_entry(payload: AddCatalogPayload):
+        try:
+            canonical = wb_manager.add_custom_entity(payload.kind, payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        status_data = await api_status()
+        return {
+            "ok": True,
+            "added": canonical,
+            "kind": payload.kind,
+            "sales_persons": status_data["sales_persons"],
+            "dealers": status_data["dealers"],
+        }
+
+    @app.post("/api/check")
+    async def check_quotation(payload: QuotationPayload):
+        result = submission_service.validate_and_check(payload.model_dump())
+        return JSONResponse(content=result)
+
+    @app.post("/api/submit")
+    async def submit_quotation(payload: QuotationPayload):
+        result = submission_service.submit_record(payload.model_dump())
+        return JSONResponse(content=result)
+
+    @app.get("/api/geocode/search")
+    async def geocode_search(q: str = Query("", max_length=300)):
+        return search_address_location(q)
+
+    @app.get("/api/geocode/reverse")
+    async def geocode_reverse(lat: float = Query(...), lon: float = Query(...)):
+        return reverse_geocode_location(lat, lon)
+
+    return app
+
+
+app = create_app()
