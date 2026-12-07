@@ -116,17 +116,17 @@ class GoogleSheetsReader:
 
     @property
     def sheet_url(self) -> str:
+        env_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
+        if env_url and extract_spreadsheet_id(env_url):
+            return env_url
         if self.saved_config_path and self.saved_config_path.exists():
             try:
                 cfg = json.loads(self.saved_config_path.read_text(encoding="utf-8"))
                 saved_url = str(cfg.get("sheet_url") or "").strip()
-                if saved_url:
+                if saved_url and extract_spreadsheet_id(saved_url):
                     return saved_url
             except Exception:
                 pass
-        env_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
-        if env_url and extract_spreadsheet_id(env_url):
-            return env_url
         return self.default_sheet_url
 
     @property
@@ -134,9 +134,7 @@ class GoogleSheetsReader:
         return extract_spreadsheet_id(self.sheet_url)
 
     def _resolve_runtime_credentials(self) -> tuple[str | None, Path | None, str]:
-        """Locate credentials from instance config, env vars, Render secret files, or saved /data file."""
-        if self.credentials_json:
-            return self.credentials_json, None, "env:GOOGLE_CREDENTIALS_JSON"
+        """Locate credentials with Render/OS environment variables as highest-priority default."""
         for env_key in (
             "GOOGLE_CREDENTIALS_JSON",
             "GOOGLE_CREDENTIAL_JSON",
@@ -147,15 +145,18 @@ class GoogleSheetsReader:
             if val:
                 return val, None, f"env:{env_key}"
 
-        if self.saved_credentials_path is not None and self.saved_credentials_path.exists():
-            return None, self.saved_credentials_path, "saved_file"
-        if self.credentials_path is not None and self.credentials_path.exists():
-            return None, self.credentials_path, "local_file"
+        if self.credentials_json:
+            return self.credentials_json, None, "env:GOOGLE_CREDENTIALS_JSON"
 
         for env_key in ("GOOGLE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
             raw = os.getenv(env_key, "").strip()
             if raw and Path(raw).exists():
                 return None, Path(raw), f"env_path:{env_key}"
+
+        if self.saved_credentials_path is not None and self.saved_credentials_path.exists():
+            return None, self.saved_credentials_path, "saved_file"
+        if self.credentials_path is not None and self.credentials_path.exists():
+            return None, self.credentials_path, "local_file"
 
         secrets_dir = Path("/etc/secrets")
         if secrets_dir.exists() and secrets_dir.is_dir():

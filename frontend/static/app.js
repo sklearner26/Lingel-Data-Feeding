@@ -463,7 +463,8 @@
       gsheetStatus.className = "badge badge-ok";
       const cacheTag = gs.from_local_cache ? " (Cached)" : "";
       gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows${cacheTag}`;
-      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"} — local cache synced`;
+      const srcTag = gs.credential_source ? ` · Source: ${gs.credential_source}` : "";
+      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"}${srcTag}`;
       syncTimestampText.textContent = gs.synced_at_iso
         ? `Google Sheet synced: ${gs.synced_at_iso}`
         : "Google Sheet connected";
