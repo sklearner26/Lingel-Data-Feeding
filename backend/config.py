@@ -24,6 +24,8 @@ DATA_DIR: Path = _resolve_data_dir()
 BACKUP_DIR: Path = DATA_DIR / "backups"
 ACTIVE_WORKBOOK_PATH: Path = DATA_DIR / "Quotation Details-latest.xlsx"
 GSHEET_CACHE_PATH: Path = DATA_DIR / "gsheet_cache.json"
+SAVED_GOOGLE_CREDENTIALS_PATH: Path = DATA_DIR / "google_credentials.json"
+SAVED_GOOGLE_SHEET_CONFIG_PATH: Path = DATA_DIR / "google_sheet_config.json"
 CUSTOM_ENTITIES_PATH: Path = DATA_DIR / "custom_entities.json"
 
 MAX_UPLOAD_SIZE_BYTES: int = int(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024
@@ -58,10 +60,7 @@ def _resolve_google_credentials_path() -> Path | None:
 
 GOOGLE_CREDENTIALS_PATH: Path | None = _resolve_google_credentials_path()
 GOOGLE_CREDENTIALS_JSON: str = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
-GOOGLE_SHEET_URL: str = os.getenv(
-    "GOOGLE_SHEET_URL",
-    DEFAULT_GOOGLE_SHEET_URL if (GOOGLE_CREDENTIALS_PATH or GOOGLE_CREDENTIALS_JSON) else "",
-).strip()
+GOOGLE_SHEET_URL: str = os.getenv("GOOGLE_SHEET_URL", DEFAULT_GOOGLE_SHEET_URL).strip()
 GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "60"))
 
 # Expected column order / logical keys

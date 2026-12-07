@@ -16,6 +16,7 @@
     workbookAvailable: false,
     stagingToken: null,
     addEntityKind: null,
+    googleSheetUrl: "",
     map: null,
     marker: null,
     dataPage: 1,
@@ -97,6 +98,15 @@
   const addEntityError = document.getElementById("addEntityError");
   const cancelEntityBtn = document.getElementById("cancelEntityBtn");
   const saveEntityBtn = document.getElementById("saveEntityBtn");
+
+  // Connect Google Sheet modal
+  const connectSheetModal = document.getElementById("connectSheetModal");
+  const gsUrlInput = document.getElementById("gsUrlInput");
+  const gsCredFileInput = document.getElementById("gsCredFileInput");
+  const gsCredJsonInput = document.getElementById("gsCredJsonInput");
+  const gsConnectError = document.getElementById("gsConnectError");
+  const cancelConnectSheetBtn = document.getElementById("cancelConnectSheetBtn");
+  const saveConnectSheetBtn = document.getElementById("saveConnectSheetBtn");
 
   // Map elements
   const locateMapBtn = document.getElementById("locateMapBtn");
@@ -426,14 +436,18 @@
   });
 
   function updateGoogleSheetPill(gs) {
-    if (!gs || !gs.configured) {
-      gsheetStatus.classList.add("hidden");
-      syncSheetBtn.classList.add("hidden");
-      syncTimestampText.textContent = "";
-      return;
-    }
     syncSheetBtn.classList.remove("hidden");
     gsheetStatus.classList.remove("hidden");
+    if (gs && gs.spreadsheet_url) {
+      state.googleSheetUrl = gs.spreadsheet_url;
+    }
+    if (!gs || !gs.configured) {
+      gsheetStatus.className = "badge badge-neutral";
+      gsheetStatus.textContent = "Google Sheet: Setup Needed";
+      gsheetStatus.title = "Click 'Connect / Update Sheet' to connect Google Sheet credentials";
+      syncTimestampText.textContent = "Google Sheet credentials not set yet";
+      return;
+    }
     if (gs.connected) {
       gsheetStatus.className = "badge badge-ok";
       const cacheTag = gs.from_local_cache ? " (Cached)" : "";
@@ -774,6 +788,62 @@
     }
   });
 
+  function openConnectSheetModal() {
+    gsUrlInput.value = state.googleSheetUrl || "";
+    gsCredFileInput.value = "";
+    gsCredJsonInput.value = "";
+    gsConnectError.textContent = "";
+    connectSheetModal.classList.remove("hidden");
+  }
+
+  cancelConnectSheetBtn.addEventListener("click", () => {
+    connectSheetModal.classList.add("hidden");
+  });
+
+  saveConnectSheetBtn.addEventListener("click", async () => {
+    gsConnectError.textContent = "";
+    const file = gsCredFileInput.files?.[0];
+    const jsonText = gsCredJsonInput.value.trim();
+    if (!file && !jsonText) {
+      gsConnectError.textContent = "Please upload your credential .json file or paste the JSON text.";
+      return;
+    }
+    saveConnectSheetBtn.disabled = true;
+    saveConnectSheetBtn.textContent = "Connecting...";
+    try {
+      const fd = new FormData();
+      fd.append("sheet_url", gsUrlInput.value.trim());
+      if (file) {
+        fd.append("credentials_file", file);
+      } else {
+        fd.append("credentials_json", jsonText);
+      }
+      const res = await fetch("/api/sheets/connect", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        gsConnectError.textContent = data.detail || "Failed to connect Google Sheet.";
+        return;
+      }
+      connectSheetModal.classList.add("hidden");
+      updateGoogleSheetPill(data.google_sheet);
+      await refreshStatus();
+      showBanner(
+        data.google_sheet?.connected ? "success" : "warning",
+        data.google_sheet?.connected
+          ? `<strong>Google Sheet Connected &amp; Cached:</strong> Loaded ${data.google_sheet.total_records.toLocaleString()} records into local cache.`
+          : `<strong>Connection Issue:</strong> ${escapeHtml(data.google_sheet?.error || "Could not fetch sheet.")}`
+      );
+      if (!dataView.classList.contains("hidden")) {
+        loadRecordsTable(1);
+      }
+    } catch (err) {
+      gsConnectError.textContent = err.message;
+    } finally {
+      saveConnectSheetBtn.disabled = false;
+      saveConnectSheetBtn.textContent = "Connect & Cache Data";
+    }
+  });
+
   syncSheetBtn.addEventListener("click", async () => {
     syncSheetBtn.disabled = true;
     const origText = syncSheetBtn.textContent;
@@ -781,6 +851,10 @@
     try {
       const res = await fetch("/api/sheets/refresh", { method: "POST" });
       const data = await res.json();
+      if (data.needs_credentials) {
+        openConnectSheetModal();
+        return;
+      }
       if (res.ok && data.google_sheet) {
         updateGoogleSheetPill(data.google_sheet);
         allDataCountBadge.textContent = data.google_sheet.total_records.toLocaleString();

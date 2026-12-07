@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -102,21 +102,35 @@ def create_app(
         return info
 
     def _gsheet_status(force_refresh: bool = False) -> dict[str, Any]:
-        if gs_reader is None or not gs_reader.is_configured():
+        if gs_reader is None:
             return {
                 "configured": False,
                 "connected": False,
+                "spreadsheet_url": "",
                 "spreadsheet_title": None,
                 "total_records": 0,
                 "sheets": [],
                 "synced_at_iso": None,
                 "from_local_cache": False,
-                "error": None,
+                "error": "Google Sheet reader unavailable.",
+            }
+        if not gs_reader.is_configured():
+            return {
+                "configured": False,
+                "connected": False,
+                "spreadsheet_url": gs_reader.sheet_url,
+                "spreadsheet_title": None,
+                "total_records": 0,
+                "sheets": [],
+                "synced_at_iso": None,
+                "from_local_cache": False,
+                "error": "Google Sheet credentials not configured yet.",
             }
         snap = gs_reader.fetch_snapshot(force_refresh=force_refresh)
         return {
             "configured": True,
             "connected": snap.connected,
+            "spreadsheet_url": gs_reader.sheet_url,
             "spreadsheet_title": snap.spreadsheet_title,
             "total_records": snap.total_records,
             "sheets": snap.sheets_summary,
@@ -179,9 +193,61 @@ def create_app(
     @app.post("/api/sheets/refresh")
     async def refresh_google_sheet():
         if gs_reader is None or not gs_reader.is_configured():
-            raise HTTPException(status_code=400, detail="Google Sheet is not configured.")
+            gs_info = _gsheet_status(force_refresh=False)
+            return {
+                "ok": False,
+                "needs_credentials": True,
+                "google_sheet": gs_info,
+            }
         gs_info = _gsheet_status(force_refresh=True)
-        return {"ok": gs_info["connected"], "google_sheet": gs_info}
+        return {"ok": gs_info["connected"], "needs_credentials": False, "google_sheet": gs_info}
+
+    @app.post("/api/sheets/connect")
+    async def connect_google_sheet(
+        sheet_url: str = Form(""),
+        credentials_json: str = Form(""),
+        credentials_file: UploadFile | None = File(None),
+    ):
+        target_reader = gs_reader or GoogleSheetsReader(
+            cache_path=wb_manager.data_dir / "gsheet_cache.json",
+            saved_credentials_path=wb_manager.data_dir / "google_credentials.json",
+            saved_config_path=wb_manager.data_dir / "google_sheet_config.json",
+        )
+        raw_creds = credentials_json.strip()
+        if credentials_file is not None and credentials_file.filename:
+            raw_bytes = await credentials_file.read()
+            if len(raw_bytes) > 512 * 1024:
+                raise HTTPException(status_code=400, detail="Credential JSON file is too large.")
+            raw_creds = raw_bytes.decode("utf-8")
+
+        try:
+            target_reader.save_credentials_and_url(
+                sheet_url=sheet_url or target_reader.sheet_url,
+                credentials_raw=raw_creds or None,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if not target_reader.is_configured():
+            raise HTTPException(status_code=400, detail="Please provide a Google service account JSON file or JSON text.")
+
+        snap = target_reader.fetch_snapshot(force_refresh=True)
+        if gs_reader is None:
+            submission_service.sheets_reader = target_reader
+        return {
+            "ok": snap.connected,
+            "google_sheet": {
+                "configured": True,
+                "connected": snap.connected,
+                "spreadsheet_url": target_reader.sheet_url,
+                "spreadsheet_title": snap.spreadsheet_title,
+                "total_records": snap.total_records,
+                "sheets": snap.sheets_summary,
+                "synced_at_iso": snap.synced_at_iso,
+                "from_local_cache": snap.from_local_cache,
+                "error": snap.error,
+            },
+        }
 
     @app.get("/api/records")
     async def list_all_records(

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Quotation Data Feeding</title>
-  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <link rel="stylesheet" href="/static/style.css?v=9" />
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -24,12 +24,12 @@
 
       <div class="workbook-controls">
         <div class="status-pills">
-          <span id="gsheetStatus" class="badge badge-neutral hidden">Connecting Google Sheet...</span>
+          <span id="gsheetStatus" class="badge badge-neutral">Connecting Google Sheet...</span>
           <span id="connStatus" class="badge badge-neutral">Checking Excel...</span>
           <span id="workbookMeta" class="meta-text">Loading...</span>
         </div>
         <div class="header-actions">
-          <button type="button" id="syncSheetBtn" class="btn btn-secondary hidden">Connect / Update Sheet</button>
+          <button type="button" id="syncSheetBtn" class="btn btn-secondary">Connect / Update Sheet</button>
           <input type="file" id="excelUploadInput" accept=".xlsx" hidden />
           <button type="button" id="uploadExcelBtn" class="btn btn-secondary">Upload Excel</button>
           <a id="downloadExcelBtn" href="/api/download" class="btn btn-primary" download>Download Updated Excel</a>
@@ -386,10 +386,37 @@
     </div>
   </div>
 
+  <!-- Connect Google Sheet Modal (shown when credentials aren't configured yet) -->
+  <div id="connectSheetModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <h3>Connect Google Sheet</h3>
+      <p class="card-subtitle" style="margin-bottom:14px;">
+        Provide your Google Sheet URL and service account JSON file (or set <code>GOOGLE_CREDENTIALS_JSON</code> in Render Environment Variables).
+      </p>
+      <div class="form-group">
+        <label for="gsUrlInput">Google Sheet URL</label>
+        <input type="text" id="gsUrlInput" placeholder="https://docs.google.com/spreadsheets/d/..." />
+      </div>
+      <div class="form-group">
+        <label for="gsCredFileInput">Upload Service Account Credential (.json)</label>
+        <input type="file" id="gsCredFileInput" accept=".json" />
+      </div>
+      <div class="form-group">
+        <label for="gsCredJsonInput">Or Paste Service Account JSON</label>
+        <textarea id="gsCredJsonInput" rows="4" placeholder='{"type": "service_account", ...}'></textarea>
+        <small class="field-error" id="gsConnectError"></small>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="cancelConnectSheetBtn" class="btn btn-ghost">Cancel</button>
+        <button type="button" id="saveConnectSheetBtn" class="btn btn-primary">Connect &amp; Cache Data</button>
+      </div>
+    </div>
+  </div>
+
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     crossorigin=""
   ></script>
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

@@ -219,3 +219,32 @@ def test_local_render_cache_save_and_reload(tmp_path: Path):
 def test_workbook_manager_never_fetches_from_repo_root():
     manager = WorkbookManager()
     assert manager.active_path.parent == manager.data_dir
+
+
+def test_connect_button_always_visible_and_needs_credentials_handled(tmp_path: Path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    manager = WorkbookManager(excel_path=data_dir / "missing.xlsx", data_dir=data_dir)
+    unconfigured_reader = GoogleSheetsReader(
+        sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit",
+        credentials_path=tmp_path / "missing_creds.json",
+        credentials_json="",
+        cache_path=data_dir / "gsheet_cache.json",
+        saved_credentials_path=data_dir / "google_credentials.json",
+        saved_config_path=data_dir / "google_sheet_config.json",
+    )
+    client = TestClient(create_app(manager=manager, sheets_reader=unconfigured_reader))
+
+    html = client.get("/").text
+    assert 'id="syncSheetBtn" class="btn btn-secondary"' in html
+
+    ref = client.post("/api/sheets/refresh").json()
+    assert ref["ok"] is False
+    assert ref["needs_credentials"] is True
+
+    # Invalid JSON rejected cleanly
+    bad = client.post(
+        "/api/sheets/connect",
+        data={"sheet_url": "https://docs.google.com/spreadsheets/d/abc123/edit", "credentials_json": "not-json"},
+    )
+    assert bad.status_code == 400
