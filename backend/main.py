@@ -128,6 +128,7 @@ def create_app(
             return {
                 "configured": False,
                 "connected": False,
+                "credential_source": gs_reader.credential_source(),
                 "spreadsheet_url": gs_reader.sheet_url,
                 "spreadsheet_title": None,
                 "total_records": 0,
@@ -140,6 +141,7 @@ def create_app(
         return {
             "configured": True,
             "connected": snap.connected,
+            "credential_source": gs_reader.credential_source(),
             "spreadsheet_url": gs_reader.sheet_url,
             "spreadsheet_title": snap.spreadsheet_title,
             "total_records": snap.total_records,

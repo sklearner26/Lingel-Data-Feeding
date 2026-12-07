@@ -248,3 +248,22 @@ def test_connect_button_always_visible_and_needs_credentials_handled(tmp_path: P
         data={"sheet_url": "https://docs.google.com/spreadsheets/d/abc123/edit", "credentials_json": "not-json"},
     )
     assert bad.status_code == 400
+
+
+def test_malformed_sheet_url_falls_back_and_runtime_env_detected(tmp_path: Path, monkeypatch):
+    assert extract_spreadsheet_id("https://docs.google.com/spreadsheets/dg2P3uNGPoBdIGp=sharing") == ""
+    monkeypatch.setenv("GOOGLE_SHEET_URL", "https://docs.google.com/spreadsheets/dg2P3uNGPoBdIGp=sharing")
+    monkeypatch.setenv(
+        "GOOGLE_CREDENTIALS",
+        '{"type": "service_account", "private_key": "k", "client_email": "x@y.iam.gserviceaccount.com"}',
+    )
+    reader = GoogleSheetsReader(
+        credentials_path=tmp_path / "none.json",
+        credentials_json="",
+        cache_path=tmp_path / "cache.json",
+        saved_credentials_path=tmp_path / "saved.json",
+        saved_config_path=tmp_path / "cfg.json",
+    )
+    assert reader.spreadsheet_id == "1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk"
+    assert reader.is_configured() is True
+    assert reader.credential_source() == "env:GOOGLE_CREDENTIALS"

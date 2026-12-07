@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
+if Path("/etc/secrets/.env").exists():
+    load_dotenv(Path("/etc/secrets/.env"))
 
 
 def _resolve_data_dir() -> Path:
@@ -50,17 +52,38 @@ DEFAULT_GOOGLE_SHEET_URL: str = (
 
 
 def _resolve_google_credentials_path() -> Path | None:
-    raw = os.getenv("GOOGLE_CREDENTIALS_PATH", "").strip()
-    if raw:
-        p = Path(raw)
-        return p if p.is_absolute() else (BASE_DIR / p)
-    if DEFAULT_GOOGLE_CREDENTIAL_FILE.exists():
-        return DEFAULT_GOOGLE_CREDENTIAL_FILE
+    for env_key in ("GOOGLE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
+        raw = os.getenv(env_key, "").strip()
+        if raw:
+            p = Path(raw)
+            return p if p.is_absolute() else (BASE_DIR / p)
+    for candidate in (
+        DEFAULT_GOOGLE_CREDENTIAL_FILE,
+        Path("/etc/secrets/quotation-checker-credential.json"),
+        Path("/etc/secrets/google_credentials.json"),
+        Path("/etc/secrets/credentials.json"),
+        Path("/etc/secrets/GOOGLE_CREDENTIALS_JSON"),
+    ):
+        if candidate.exists():
+            return candidate
     return None
 
 
+def _resolve_google_credentials_json() -> str:
+    for env_key in (
+        "GOOGLE_CREDENTIALS_JSON",
+        "GOOGLE_CREDENTIAL_JSON",
+        "GOOGLE_CREDENTIALS",
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+    ):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            return val
+    return ""
+
+
 GOOGLE_CREDENTIALS_PATH: Path | None = _resolve_google_credentials_path()
-GOOGLE_CREDENTIALS_JSON: str = os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()
+GOOGLE_CREDENTIALS_JSON: str = _resolve_google_credentials_json()
 GOOGLE_SHEET_URL: str = os.getenv("GOOGLE_SHEET_URL", DEFAULT_GOOGLE_SHEET_URL).strip()
 GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "60"))
 

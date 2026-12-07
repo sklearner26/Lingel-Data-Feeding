@@ -49,6 +49,9 @@ def extract_spreadsheet_id(url_or_id: str) -> str:
     m = SHEET_ID_RE.search(s)
     if m:
         return m.group(1)
+    # Only treat raw input as an ID if it has no URL/path characters
+    if "/" in s or ":" in s or "=" in s:
+        return ""
     return s
 
 
@@ -121,29 +124,68 @@ class GoogleSheetsReader:
                     return saved_url
             except Exception:
                 pass
+        env_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
+        if env_url and extract_spreadsheet_id(env_url):
+            return env_url
         return self.default_sheet_url
 
     @property
     def spreadsheet_id(self) -> str:
         return extract_spreadsheet_id(self.sheet_url)
 
+    def _resolve_runtime_credentials(self) -> tuple[str | None, Path | None, str]:
+        """Locate credentials from instance config, env vars, Render secret files, or saved /data file."""
+        if self.credentials_json:
+            return self.credentials_json, None, "env:GOOGLE_CREDENTIALS_JSON"
+        for env_key in (
+            "GOOGLE_CREDENTIALS_JSON",
+            "GOOGLE_CREDENTIAL_JSON",
+            "GOOGLE_CREDENTIALS",
+            "GOOGLE_SERVICE_ACCOUNT_JSON",
+        ):
+            val = os.getenv(env_key, "").strip()
+            if val:
+                return val, None, f"env:{env_key}"
+
+        if self.saved_credentials_path is not None and self.saved_credentials_path.exists():
+            return None, self.saved_credentials_path, "saved_file"
+        if self.credentials_path is not None and self.credentials_path.exists():
+            return None, self.credentials_path, "local_file"
+
+        for env_key in ("GOOGLE_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS"):
+            raw = os.getenv(env_key, "").strip()
+            if raw and Path(raw).exists():
+                return None, Path(raw), f"env_path:{env_key}"
+
+        secrets_dir = Path("/etc/secrets")
+        if secrets_dir.exists() and secrets_dir.is_dir():
+            for f in sorted(secrets_dir.iterdir()):
+                if f.is_file() and f.stat().st_size < 100_000:
+                    try:
+                        txt = f.read_text(encoding="utf-8", errors="ignore")
+                        if '"service_account"' in txt and '"private_key"' in txt:
+                            return None, f, f"secret_file:{f.name}"
+                    except OSError:
+                        continue
+
+        return None, None, "none"
+
+    def credential_source(self) -> str:
+        _, _, src = self._resolve_runtime_credentials()
+        return src
+
     def is_configured(self) -> bool:
-        has_creds = (
-            bool(self.credentials_json)
-            or (self.credentials_path is not None and self.credentials_path.exists())
-            or (self.saved_credentials_path is not None and self.saved_credentials_path.exists())
-        )
+        raw_json, cred_path, _ = self._resolve_runtime_credentials()
+        has_creds = bool(raw_json) or (cred_path is not None and cred_path.exists())
         return bool(self.spreadsheet_id and has_creds)
 
     def _build_credentials(self) -> Credentials:
-        if self.credentials_json:
-            info = _parse_service_account_json(self.credentials_json)
+        raw_json, cred_path, _ = self._resolve_runtime_credentials()
+        if raw_json:
+            info = _parse_service_account_json(raw_json)
             return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
-        if self.saved_credentials_path is not None and self.saved_credentials_path.exists():
-            info = _parse_service_account_json(self.saved_credentials_path.read_text(encoding="utf-8"))
-            return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
-        if self.credentials_path is not None and self.credentials_path.exists():
-            info = _parse_service_account_json(self.credentials_path.read_text(encoding="utf-8"))
+        if cred_path is not None and cred_path.exists():
+            info = _parse_service_account_json(cred_path.read_text(encoding="utf-8"))
             return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
         raise FileNotFoundError("Google service account credentials not found.")
 
