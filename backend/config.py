@@ -35,6 +35,7 @@ ALLOWED_EXTENSIONS: tuple[str, ...] = (".xlsx",)
 # Duplicate detection thresholds
 ADDRESS_STRONG_THRESHOLD: float = float(os.getenv("ADDRESS_STRONG_THRESHOLD", "95.0"))
 ADDRESS_POSSIBLE_THRESHOLD: float = float(os.getenv("ADDRESS_POSSIBLE_THRESHOLD", "85.0"))
+ADDRESS_WEAK_THRESHOLD: float = float(os.getenv("ADDRESS_WEAK_THRESHOLD", "50.0"))
 
 # Optional online Photon (OpenStreetMap) geocoding
 PHOTON_SEARCH_URL: str = os.getenv("PHOTON_SEARCH_URL", "https://photon.komoot.io/api")
@@ -48,7 +49,7 @@ DEFAULT_GOOGLE_SHEET_URL: str = (
 )
 
 GOOGLE_SHEET_URL: str = os.getenv("GOOGLE_SHEET_URL", DEFAULT_GOOGLE_SHEET_URL).strip()
-GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "60"))
+GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "300"))
 
 # Expected column order / logical keys
 EXPECTED_COLUMNS: list[str] = [

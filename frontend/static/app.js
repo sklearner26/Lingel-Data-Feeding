@@ -141,6 +141,38 @@
       .replace(/"/g, "&quot;");
   }
 
+  async function safeFetchJson(url, options = {}, timeoutMs = 12000) {
+    const controller = new AbortController();
+    const callerSignal = options.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      const rawText = await res.text();
+      let data = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { detail: `Unexpected server response (${res.status}).` };
+        }
+      }
+      return { ok: res.ok, status: res.status, data };
+    } finally {
+      clearTimeout(timer);
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
+    }
+  }
+
   function isoToDDMMYYYY(iso) {
     if (!iso || !iso.includes("-")) return "--";
     const [y, m, d] = iso.split("-");
@@ -671,35 +703,63 @@
     }
 
     for (const a of dup.address_matches || []) {
-      const label = a.same_sales_person
-        ? "Address Duplicate (Same Sales Person)"
-        : "Area Ownership Conflict (Different Sales Person)";
+      const tierLabel =
+        a.classification === "strong"
+          ? "Strong Address Match"
+          : a.classification === "possible"
+            ? "Possible Address Match"
+            : "Weak Address Match";
       cards.push(`
         <div class="match-card">
           <div class="match-card-head">
-            <span>${label} — ${a.similarity_score}% Match</span>
+            <span>${tierLabel} — ${a.similarity_score}% Similarity</span>
             <span>Sheet: ${escapeHtml(a.sheet_name)} | Excel Row #${a.row_number}</span>
           </div>
-          <div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
-            <strong>Existing Sales Person:</strong> ${escapeHtml(a.existing_sales_person)} |
-            <strong>Submitted Sales Person:</strong> ${escapeHtml(a.submitted_sales_person)}
-            ${a.matching_components && a.matching_components.length ? `<br/><strong>Matching Components:</strong> ${a.matching_components.map(escapeHtml).join(" | ")}` : ""}
-          </div>
+          ${
+            a.matching_components && a.matching_components.length
+              ? `<div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
+                  <strong>Matching Components:</strong> ${a.matching_components.map(escapeHtml).join(" | ")}
+                </div>`
+              : ""
+          }
           ${renderRecordTable(a.record)}
         </div>
       `);
     }
 
-    for (const s of dup.suspicious_matches || []) {
-      cards.push(`
-        <div class="match-card">
-          <div class="match-card-head">
-            <span>Flagged Variation: ${escapeHtml(s.reason)}</span>
-            <span>Sheet: ${escapeHtml(s.sheet_name)} | Excel Row #${s.row_number}</span>
+    if ((dup.address_matches || []).length === 0) {
+      for (const w of dup.weak_matches || []) {
+        cards.push(`
+          <div class="match-card">
+            <div class="match-card-head">
+              <span>Weak Locality/City Match — ${w.similarity_score}% Similarity</span>
+              <span>Sheet: ${escapeHtml(w.sheet_name)} | Excel Row #${w.row_number}</span>
+            </div>
+            ${
+              w.matching_components && w.matching_components.length
+                ? `<div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
+                    <strong>Shared Broad Components:</strong> ${w.matching_components.map(escapeHtml).join(" | ")}
+                  </div>`
+                : ""
+            }
+            ${renderRecordTable(w.record)}
           </div>
-          ${renderRecordTable(s.record)}
-        </div>
-      `);
+        `);
+      }
+    }
+
+    if ((dup.address_matches || []).length === 0) {
+      for (const s of dup.suspicious_matches || []) {
+        cards.push(`
+          <div class="match-card">
+            <div class="match-card-head">
+              <span>Flagged Variation: ${escapeHtml(s.reason)}</span>
+              <span>Sheet: ${escapeHtml(s.sheet_name)} | Excel Row #${s.row_number}</span>
+            </div>
+            ${renderRecordTable(s.record)}
+          </div>
+        `);
+      }
     }
 
     duplicateMatchesList.innerHTML = cards.join("");
@@ -992,6 +1052,8 @@
       state.stagingToken = null;
       await refreshStatus();
       showBanner("success", `<strong>Workbook Activated:</strong> ${escapeHtml(data.message)}`);
+    } catch (err) {
+      showBanner("danger", `<strong>Activation Failed:</strong> ${escapeHtml(err?.message || "Could not activate workbook.")}`);
     } finally {
       confirmUploadBtn.disabled = false;
     }
@@ -1212,38 +1274,22 @@
     return [...new Set(out.filter((x) => x && x.length > 2))];
   }
 
-  /* ---- Geocoders (Photon + Nominatim fallback) ---- */
-  const avFromPhoton = (f) => {
-    const p = f.properties || {};
-    const g = (f.geometry && f.geometry.coordinates) || [79, 22.5];
+  /* ---- Same-Origin Backend Geocoder Proxy (Photon handled server-side) ---- */
+  const avFromBackend = (r) => {
+    const d = r?.location_details || {};
     return {
-      lat: g[1],
-      lon: g[0],
-      name: p.name || "",
+      lat: Number(r.lat),
+      lon: Number(r.lon),
+      zoom: Number(r.zoom) || 15,
+      name: r.name || d.name || "",
+      accuracy: r.accuracy || "",
       fields: {
-        house: p.housenumber || "",
-        road: p.street || (p.osm_key === "highway" ? p.name : "") || "",
-        locality: p.locality || p.district || (["suburb", "neighbourhood"].includes(p.osm_value) ? p.name : "") || "",
-        city: p.city || p.county || "",
-        state: p.state || "",
-        pin: p.postcode || "",
-      },
-    };
-  };
-
-  const avFromNom = (r) => {
-    const a = r.address || {};
-    return {
-      lat: +r.lat,
-      lon: +r.lon,
-      name: r.name || "",
-      fields: {
-        house: a.house_number || "",
-        road: a.road || "",
-        locality: a.suburb || a.neighbourhood || a.city_district || a.quarter || a.village || "",
-        city: a.city || a.town || a.county || a.state_district || "",
-        state: a.state || "",
-        pin: a.postcode || "",
+        house: d.housenumber || d.house || "",
+        road: d.street || d.road || "",
+        locality: d.locality || r.district || d.district || "",
+        city: r.city || d.city || "",
+        state: r.state || d.state || "",
+        pin: r.postcode || d.postcode || "",
       },
     };
   };
@@ -1255,43 +1301,84 @@
       .filter((x, i, a) => x && a.indexOf(x) === i)
       .join(", ");
 
-  async function avPhoton(q, india) {
-    const r = await fetch(
-      `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=8&lang=en${india ? "&bbox=68,6,98,36" : ""}`
-    );
-    const j = await r.json();
-    return (j.features || []).filter((f) => !india || f.properties?.countrycode === "IN").map(avFromPhoton);
+  const avResultCache = new Map();
+  const avReverseCache = new Map();
+  let avSearchAbort = null;
+  let avReverseAbort = null;
+  let avAreasAbort = null;
+  let avInFlightKey = "";
+
+  function avCacheSet(map, key, val) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > 150) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
   }
 
-  async function avNominatim(q, india) {
-    try {
-      const r = await fetch(
-        `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=6&q=${encodeURIComponent(q)}${
-          india ? "&countrycodes=in" : ""
-        }`
-      );
-      return (await r.json()).map(avFromNom);
-    } catch {
-      return [];
+  async function avGeocodeProxy(q, alt, india, limit = 8, signal) {
+    const key = `${india ? "IN" : "ANY"}|${limit}|${q.toLowerCase()}|${(alt || "").toLowerCase()}`;
+    if (avResultCache.has(key)) {
+      return avResultCache.get(key);
     }
+    const params = new URLSearchParams({
+      q,
+      india: india ? "true" : "false",
+      limit: String(limit),
+    });
+    if (alt && alt.toLowerCase() !== q.toLowerCase()) {
+      params.set("alt", alt);
+    }
+    const { ok, data } = await safeFetchJson(`/api/geocode?${params.toString()}`, { signal }, 12000);
+    if (!ok) {
+      return {
+        online: false,
+        list: [],
+        used: q,
+        message: data?.message || data?.detail || "Address search service is temporarily unavailable.",
+      };
+    }
+    const list = (data.results || []).map(avFromBackend);
+    const payload = {
+      online: data.online !== false,
+      list,
+      used: data.corrected_query || q,
+      message: data.message || "",
+    };
+    if (payload.online) {
+      avCacheSet(avResultCache, key, payload);
+    }
+    return payload;
   }
 
   async function avReverse(lat, lon) {
-    try {
-      const j = await (await fetch(`https://photon.komoot.io/reverse?lon=${lon}&lat=${lat}`)).json();
-      if (j.features && j.features[0]) return avFromPhoton(j.features[0]);
-    } catch {
-      // fallback to Nominatim
+    const rlat = Number(lat).toFixed(5);
+    const rlon = Number(lon).toFixed(5);
+    const key = `${rlat},${rlon}`;
+    if (avReverseCache.has(key)) {
+      return avReverseCache.get(key);
     }
-    try {
-      const j = await (
-        await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&lat=${lat}&lon=${lon}`)
-      ).json();
-      if (j.address) return avFromNom(j);
-    } catch {
-      // reverse unavailable
+    if (avReverseAbort) {
+      avReverseAbort.abort();
     }
-    return null;
+    avReverseAbort = new AbortController();
+    try {
+      const { ok, data } = await safeFetchJson(
+        `/api/geocode/reverse?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}`,
+        { signal: avReverseAbort.signal },
+        10000
+      );
+      if (ok && data?.result) {
+        const parsed = avFromBackend(data.result);
+        avCacheSet(avReverseCache, key, parsed);
+        return parsed;
+      }
+      return null;
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+      return null;
+    }
   }
 
   function avCloseAlts(toks) {
@@ -1315,44 +1402,10 @@
     return groups;
   }
 
-  async function avFetchCandidates(q, deep, india, collectAll = false) {
-    const vs = avVariants(q);
-    let found = [];
-    let used = vs[0] || q;
-    let firstUsed = null;
-    const limitVariants = collectAll ? (deep ? 5 : 3) : deep ? 7 : 4;
-    for (const v of vs.slice(0, limitVariants)) {
-      let res = await avPhoton(v, india);
-      if ((deep || (collectAll && found.length < 8)) && res.length < 3) {
-        res = res.concat(await avNominatim(v, india));
-      }
-      if (res.length) {
-        if (!firstUsed) firstUsed = v;
-        found = found.concat(res);
-        used = firstUsed;
-        if (!collectAll) break;
-      }
-    }
-    return { list: found, used };
-  }
-
   const avLearn = (list) =>
     list.forEach((c) => [c.name, c.fields.road, c.fields.locality, c.fields.city, c.fields.state].forEach(avAddVoc));
 
-  async function avEnrich(an, india) {
-    const todo = an.toks
-      .filter((t, i) => t.length >= 3 && !/\d/.test(t) && (an.needs[i] || an.cands[i][0].unk))
-      .slice(0, 2);
-    for (const t of todo) {
-      try {
-        avLearn(await avPhoton(t, india));
-      } catch {
-        // ignore enrich error
-      }
-    }
-  }
-
-  function avRank(list, qs, maxItems = 10) {
+  function avRank(list, qs, maxItems = 8) {
     const seen = new Set();
     const n = Math.max(list.length, 1);
     return list
@@ -1405,7 +1458,9 @@
       }
     });
     avAreaLayer = L.layerGroup().addTo(avMap);
-    avMap.on("click", (e) => avPick(e.latlng.lat, e.latlng.lng));
+    avMap.on("click", (e) => {
+      avPick(e.latlng.lat, e.latlng.lng).catch(() => {});
+    });
   }
 
   function avPlace(lat, lon, zoom) {
@@ -1417,7 +1472,7 @@
       avMarker = L.marker([lat, lon], { draggable: true }).addTo(avMap);
       avMarker.on("dragend", () => {
         const ll = avMarker.getLatLng();
-        avPick(ll.lat, ll.lng);
+        avPick(ll.lat, ll.lng).catch(() => {});
       });
     }
     avMap.setView([lat, lon], zoom || 16);
@@ -1437,85 +1492,103 @@
     avPlace(lat, lon, avMap && avMap.getZoom() < 15 ? 16 : avMap?.getZoom() || 16);
     avPinAdjusted = true;
     const keepAll = Boolean(avKeepAll && avKeepAll.checked);
-    const c = await avReverse(lat, lon);
-    if (c) {
-      c.lat = lat;
-      c.lon = lon;
-      if (!keepAll || !avLastList.length) avLastList = [c];
-      avChoose(c, avCurQ, true, true);
-    } else {
-      const manual = {
-        lat: Number(lat.toFixed(6)),
-        lon: Number(lon.toFixed(6)),
-        name: "Manual Map Pin",
-        fields: { house: "", road: "", locality: "", city: "", state: "", pin: "" },
-      };
-      if (!keepAll || !avLastList.length) avLastList = [manual];
-      avChoose(manual, avCurQ, true, true);
+    try {
+      const c = await avReverse(lat, lon);
+      if (c) {
+        c.lat = lat;
+        c.lon = lon;
+        if (!keepAll || !avLastList.length) avLastList = [c];
+        await avChoose(c, avCurQ, true, true);
+      } else {
+        const manual = {
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          name: "Manual Map Pin",
+          fields: { house: "", road: "", locality: "", city: "", state: "", pin: "" },
+        };
+        if (!keepAll || !avLastList.length) avLastList = [manual];
+        await avChoose(manual, avCurQ, true, true);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      avWarn.textContent = "Reverse geocoding unavailable; pinned coordinates preserved.";
     }
   }
 
-  /* ---- Validator Pipeline ---- */
+  /* ---- Validator Pipeline (1 deduplicated same-origin request per search) ---- */
   async function avProcess(text, o = {}) {
-    const id = ++avBusy;
+    const clean = String(text || "").trim();
+    if (clean.length < 2) return;
+
     const india = avIndia.checked;
-    const keepAll = Boolean(avKeepAll && avKeepAll.checked);
-    avCurQ = text;
-    let an = avAnalyze(text);
+    avCurQ = clean;
+    let an = avAnalyze(clean);
     avCurAn = an;
     if (avOrigText) {
       avOrigAn = avAnalyze(avOrigText);
     }
     avRenderCorr();
+
+    const altQuery =
+      an.needs.some(Boolean) && an.vars[0]
+        ? an.vars[0].text
+        : avOrigText && avOrigText !== clean
+          ? avOrigText
+          : "";
+    const reqKey = `${india ? "IN" : "ANY"}|8|${clean.toLowerCase()}|${altQuery.toLowerCase()}`;
+
+    if (avInFlightKey === reqKey && !o.force) {
+      return;
+    }
+
+    if (avSearchAbort) {
+      avSearchAbort.abort();
+    }
+    avSearchAbort = new AbortController();
+    avInFlightKey = reqKey;
+    const id = ++avBusy;
+
     avSugs.innerHTML = '<div class="av-note">Searching…</div>';
     avDym.innerHTML = "";
     avCnt.textContent = "";
+
     try {
-      const [fc] = await Promise.all([
-        avFetchCandidates(text, o.deep || keepAll, india, keepAll),
-        avEnrich(an, india),
-      ]);
+      const fc = await avGeocodeProxy(clean, altQuery, india, 8, avSearchAbort.signal);
       if (id !== avBusy) return;
-      an = avAnalyze(text);
+
+      if (!fc.online) {
+        avSugs.innerHTML = `<div class="av-note">${escapeHtml(
+          fc.message || "Address search service is temporarily unavailable. You can still pick a pin on the map."
+        )}</div>`;
+        avCnt.textContent = "";
+        return;
+      }
+
+      let list = fc.list || [];
+      avLearn(list);
+      an = avAnalyze(clean);
       avCurAn = an;
       if (avOrigText) {
         avOrigAn = avAnalyze(avOrigText);
       }
       avRenderCorr();
-      let list = fc.list;
-      const qs = [text];
 
-      const extraQueries = [];
-      if ((!o.auto || keepAll) && an.vars.length && an.needs.some(Boolean)) {
-        an.vars.slice(0, keepAll ? 2 : 1).forEach((v) => extraQueries.push(v.text));
-      }
-      if (keepAll && avOrigText && avOrigText !== text) {
-        extraQueries.push(avOrigText);
-        if (avOrigAn && avOrigAn.vars.length) {
-          avOrigAn.vars.slice(0, 2).forEach((v) => extraQueries.push(v.text));
-        }
-      }
-      const uniqueExtras = [...new Set(extraQueries.filter((q) => q && q !== text))].slice(0, keepAll ? 3 : 1);
-      if (uniqueExtras.length) {
-        const extraResults = await Promise.all(
-          uniqueExtras.map((eq) => avFetchCandidates(eq, false, india, keepAll).catch(() => ({ list: [] })))
-        );
-        if (id !== avBusy) return;
-        extraResults.forEach((er, idx) => {
-          list = list.concat(er.list || []);
-          qs.push(uniqueExtras[idx]);
-        });
-      }
-
-      avLearn(list);
-      list = avRank(list, qs, keepAll ? 20 : 10);
+      const qs = [clean];
+      if (altQuery && altQuery !== clean) qs.push(altQuery);
+      list = avRank(list, qs, 8);
       avLastList = list;
-      avRenderSugs(list, text, fc.used);
+      avRenderSugs(list, clean, fc.used, fc.message);
       if (o.auto && list[0]) {
-        avChoose(list[0], text, false, false);
+        await avChoose(list[0], clean, false, false);
       }
-    } catch {
-      avSugs.innerHTML = '<div class="av-note">Network error. Check your connection and try again.</div>';
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      avSugs.innerHTML =
+        '<div class="av-note">Address lookup timed out or failed. Please try again or pick directly on the map.</div>';
+    } finally {
+      if (avInFlightKey === reqKey) {
+        avInFlightKey = "";
+      }
     }
   }
 
@@ -1622,17 +1695,16 @@
     }
   }
 
-  function avRenderSugs(list, q, used) {
+  function avRenderSugs(list, q, used, serverMsg = "") {
     avCnt.textContent = list.length ? `(${list.length})` : "";
     if (!list.length) {
-      avSugs.innerHTML =
-        '<div class="av-note">No match. Try a spelling correction above, fewer words (area + city), or click the map.</div>';
+      avSugs.innerHTML = `<div class="av-note">${escapeHtml(
+        serverMsg || "No match. Try a spelling correction above, fewer words (area + city), or click the map."
+      )}</div>`;
       return;
     }
-    if (avNormalize(q) !== used) {
-      avDym.innerHTML = `<div class="av-dym">Full text found nothing, so results are for the simpler search: <b>${escapeHtml(
-        used
-      )}</b></div>`;
+    if (used && avNormalize(q) !== avNormalize(used)) {
+      avDym.innerHTML = `<div class="av-dym">Searched using cleaned query: <b>${escapeHtml(used)}</b></div>`;
     }
     avSugs.innerHTML = list
       .map(
@@ -1643,7 +1715,9 @@
       )
       .join("");
     avSugs.querySelectorAll(".av-sug").forEach((el) => {
-      el.addEventListener("click", () => avChoose(list[+el.dataset.i], avCurQ, false, false));
+      el.addEventListener("click", () => {
+        avChoose(list[+el.dataset.i], avCurQ, false, false).catch(() => {});
+      });
     });
   }
 
@@ -1660,13 +1734,17 @@
     avCurrent = c;
     avPinAdjusted = pinAdjusted;
     avSugs.querySelectorAll(".av-sug").forEach((el, i) => el.classList.toggle("on", avLastList[i] === c));
-    if (!fromMap) avPlace(c.lat, c.lon);
+    if (!fromMap) avPlace(c.lat, c.lon, c.zoom || 16);
     if (!c.fields.pin || !c.fields.road) {
-      const r = await avReverse(c.lat, c.lon);
-      if (r) {
-        for (const k in r.fields) {
-          if (!c.fields[k]) c.fields[k] = r.fields[k];
+      try {
+        const r = await avReverse(c.lat, c.lon);
+        if (r) {
+          for (const k in r.fields) {
+            if (!c.fields[k]) c.fields[k] = r.fields[k];
+          }
         }
+      } catch (err) {
+        if (err?.name === "AbortError") return;
       }
     }
     if (!c.fields.house) {
@@ -1691,87 +1769,84 @@
     if (miss.length) w.push("Missing details (optional): " + miss.join(", ") + ".");
     avWarn.textContent = w.join(" ");
     avDetailCard.classList.remove("hidden");
-    avLoadAreas(c);
+    avLoadAreas(c).catch(() => {});
   }
 
   async function avLoadAreas(c) {
+    if (avAreasAbort) {
+      avAreasAbort.abort();
+    }
+    avAreasAbort = new AbortController();
+    const signal = avAreasAbort.signal;
+
     avAreasCard.classList.remove("hidden");
     if (avAreaLayer) avAreaLayer.clearLayers();
     avPinAreas.innerHTML = '<span class="av-note">Loading…</span>';
     avNearAreas.innerHTML = '<span class="av-note">Loading…</span>';
 
-    (async () => {
-      const pin = c.fields.pin;
-      let html = '<span class="av-note">No PIN code found.</span>';
-      if (/^\d{6}$/.test(pin)) {
-        try {
-          const j = await (await fetch("https://api.postalpincode.in/pincode/" + pin)).json();
-          const po = (j[0] && j[0].PostOffice) || [];
-          if (po.length) {
-            html = po
-              .map(
-                (p) =>
-                  `<span class="av-chip" data-geo="${escapeHtml(p.Name + ", " + p.District + ", " + p.State)}">${escapeHtml(
-                    p.Name
-                  )}</span>`
-              )
-              .join("");
-          }
-        } catch {
-          html = '<span class="av-note">PIN lookup unavailable.</span>';
-        }
-      }
-      avPinAreas.innerHTML = html;
-      avPinAreas.querySelectorAll(".av-chip[data-geo]").forEach((el) => {
-        el.addEventListener("click", async () => {
-          const r = await avNominatim(el.dataset.geo, true);
-          const g = r[0] || (await avPhoton(el.dataset.geo, true).catch(() => []))[0];
-          if (g) {
-            avPlace(g.lat, g.lon, 15);
-            avPick(g.lat, g.lon);
-          }
-        });
+    try {
+      const params = new URLSearchParams({
+        lat: String(c.lat),
+        lon: String(c.lon),
+        pin: String(c.fields.pin || ""),
       });
-    })();
+      const { ok, data } = await safeFetchJson(`/api/geocode/areas?${params.toString()}`, { signal }, 10000);
+      if (signal.aborted) return;
 
-    (async () => {
-      try {
-        const ql = `[out:json][timeout:15];node["place"~"suburb|neighbourhood|quarter|village|locality|town|hamlet"]["name"](around:3000,${c.lat},${c.lon});out 40;`;
-        const j = await (
-          await fetch("https://overpass-api.de/api/interpreter", {
-            method: "POST",
-            body: "data=" + encodeURIComponent(ql),
-          })
-        ).json();
-        const els = (j.elements || [])
-          .map((e) => ({
-            n: e.tags.name,
-            lat: e.lat,
-            lon: e.lon,
-            d: Math.hypot(e.lat - c.lat, (e.lon - c.lon) * Math.cos((c.lat * Math.PI) / 180)),
-          }))
-          .sort((a, b) => a.d - b.d);
-        els.forEach((e) => avAddVoc(e.n));
-        avNearAreas.innerHTML = els.length
-          ? els.map((e, i) => `<span class="av-chip" data-i="${i}">${escapeHtml(e.n)}</span>`).join("")
-          : '<span class="av-note">None found in OpenStreetMap.</span>';
+      const pinAreas = ok ? data.pin_areas || [] : [];
+      if (pinAreas.length) {
+        avPinAreas.innerHTML = pinAreas
+          .map((p) => `<span class="av-chip" data-geo="${escapeHtml(p.query)}">${escapeHtml(p.name)}</span>`)
+          .join("");
+        avPinAreas.querySelectorAll(".av-chip[data-geo]").forEach((el) => {
+          el.addEventListener("click", async () => {
+            try {
+              const r = await avGeocodeProxy(el.dataset.geo, "", true, 1);
+              const g = r.list && r.list[0];
+              if (g) {
+                avPlace(g.lat, g.lon, 15);
+                await avPick(g.lat, g.lon);
+              }
+            } catch {
+              // keep current map state cleanly on lookup error
+            }
+          });
+        });
+      } else if (data?.pin_status === "none") {
+        avPinAreas.innerHTML = '<span class="av-note">No PIN code found.</span>';
+      } else {
+        avPinAreas.innerHTML = '<span class="av-note">PIN lookup unavailable.</span>';
+      }
+
+      const nearAreas = ok ? data.nearby_areas || [] : [];
+      nearAreas.forEach((e) => avAddVoc(e.name));
+      if (nearAreas.length) {
+        avNearAreas.innerHTML = nearAreas
+          .map((e, i) => `<span class="av-chip" data-i="${i}">${escapeHtml(e.name)}</span>`)
+          .join("");
         if (avAreaLayer && typeof L !== "undefined") {
-          els.forEach((e) =>
+          nearAreas.forEach((e) =>
             L.circleMarker([e.lat, e.lon], { radius: 5, color: "#d97706", weight: 2, fillOpacity: 0.5 })
-              .bindTooltip(e.n)
+              .bindTooltip(e.name)
               .addTo(avAreaLayer)
           );
         }
         avNearAreas.querySelectorAll(".av-chip[data-i]").forEach((el) => {
           el.addEventListener("click", () => {
-            const e = els[+el.dataset.i];
-            if (e) avPick(e.lat, e.lon);
+            const e = nearAreas[+el.dataset.i];
+            if (e) avPick(e.lat, e.lon).catch(() => {});
           });
         });
-      } catch {
+      } else if (data?.nearby_status === "ok") {
+        avNearAreas.innerHTML = '<span class="av-note">None found in OpenStreetMap.</span>';
+      } else {
         avNearAreas.innerHTML = '<span class="av-note">Nearby lookup unavailable.</span>';
       }
-    })();
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      avPinAreas.innerHTML = '<span class="av-note">PIN lookup unavailable.</span>';
+      avNearAreas.innerHTML = '<span class="av-note">Nearby lookup unavailable.</span>';
+    }
   }
 
   function applyValidatedAddressToForm(useStandardized) {
@@ -1811,23 +1886,33 @@
   avKeepOrigBtn.addEventListener("click", () => applyValidatedAddressToForm(false));
   avCopyBtn.addEventListener("click", () => {
     if (!avCurrent) return;
-    navigator.clipboard.writeText(
-      JSON.stringify(
-        {
-          input: avOrigText || avCurQ,
-          corrected: avCurQ,
-          lat: avCurrent.lat,
-          lon: avCurrent.lon,
-          ...avCurrent.fields,
-        },
-        null,
-        2
-      )
+    const text = JSON.stringify(
+      {
+        input: avOrigText || avCurQ,
+        corrected: avCurQ,
+        lat: avCurrent.lat,
+        lon: avCurrent.lon,
+        ...avCurrent.fields,
+      },
+      null,
+      2
     );
-    avCopyBtn.textContent = "Copied";
-    setTimeout(() => {
-      avCopyBtn.textContent = "Copy JSON";
-    }, 1200);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          avCopyBtn.textContent = "Copied";
+          setTimeout(() => {
+            avCopyBtn.textContent = "Copy JSON";
+          }, 1200);
+        })
+        .catch(() => {
+          avCopyBtn.textContent = "Copy failed";
+          setTimeout(() => {
+            avCopyBtn.textContent = "Copy JSON";
+          }, 1200);
+        });
+    }
   });
 
   locateMapBtn.addEventListener("click", () => {
@@ -1849,6 +1934,10 @@
 
   avInput.addEventListener("input", () => {
     clearTimeout(avTimer);
+    if (avSearchAbort) {
+      avSearchAbort.abort();
+      avInFlightKey = "";
+    }
     avOrigText = "";
     avOrigAn = null;
     const v = avInput.value.trim();
@@ -1861,14 +1950,14 @@
       avCnt.textContent = "";
       return;
     }
-    avTimer = setTimeout(() => avProcess(v), 450);
+    avTimer = setTimeout(() => avProcess(v), 500);
   });
 
   const avSubmitSearch = () => {
     const v = avInput.value.trim();
     if (v) {
       clearTimeout(avTimer);
-      avProcess(v, { deep: true, auto: true });
+      avProcess(v, { deep: true, auto: true, force: true });
     }
   };
   avSearchBtn.addEventListener("click", avSubmitSearch);
@@ -1880,12 +1969,18 @@
   });
   avIndia.addEventListener("change", () => {
     const v = avInput.value.trim();
-    if (v.length >= 3) avProcess(v, { deep: true });
+    if (v.length >= 3) avProcess(v, { deep: true, force: true });
   });
   avKeepAll.addEventListener("change", () => {
     avRenderCorr();
     const v = avInput.value.trim();
-    if (v.length >= 3) avProcess(v, { deep: true });
+    if (v.length >= 3) avProcess(v, { deep: true, force: true });
+  });
+
+  window.addEventListener("beforeunload", () => {
+    if (avSearchAbort) avSearchAbort.abort();
+    if (avReverseAbort) avReverseAbort.abort();
+    if (avAreasAbort) avAreasAbort.abort();
   });
 
   // Navigation Tabs & View All Data Explorer

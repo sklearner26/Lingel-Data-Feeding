@@ -187,6 +187,7 @@ class GoogleSheetsReader:
         cache_ttl_seconds: int = GOOGLE_SHEET_CACHE_TTL_SECONDS,
         allow_env: bool = True,
     ) -> None:
+        self._explicit_sheet_url = (sheet_url or "").strip() if sheet_url is not None else ""
         self.default_sheet_url = (sheet_url if sheet_url is not None else GOOGLE_SHEET_URL).strip()
         self.credentials_json = (credentials_json or "").strip()
         self.cache_path = cache_path if cache_path is not None else GSHEET_CACHE_PATH
@@ -200,8 +201,13 @@ class GoogleSheetsReader:
         self.allow_env = allow_env
         self._cache: GoogleSheetSnapshot | None = None
 
+    def invalidate_cache(self) -> None:
+        self._cache = None
+
     @property
     def sheet_url(self) -> str:
+        if self._explicit_sheet_url:
+            return self._explicit_sheet_url
         if self.allow_env:
             env_url = _clean_env_scalar(os.getenv("GOOGLE_SHEET_URL", ""))
             if env_url and extract_spreadsheet_id(env_url):

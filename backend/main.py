@@ -17,7 +17,11 @@ from backend.catalog import CANONICAL_DEALERS, CANONICAL_SALES_PERSONS, canonica
 from backend.config import BASE_DIR, SALUTATION_OPTIONS
 from backend.excel.excel_reader import get_cached_workbook_data
 from backend.excel.workbook_manager import WorkbookManager
-from backend.services.geocode_service import reverse_geocode_location, search_address_location
+from backend.services.geocode_service import (
+    lookup_area_details,
+    reverse_geocode_location,
+    search_address_location,
+)
 from backend.services.submission_service import SubmissionService
 from backend.sheets.google_sheets_reader import GoogleSheetsReader
 
@@ -348,13 +352,79 @@ def create_app(
         result = submission_service.submit_record(payload.model_dump())
         return JSONResponse(content=result)
 
+    @app.get("/api/geocode")
+    def geocode_proxy(
+        q: str = Query("", max_length=300),
+        alt: str = Query("", max_length=300),
+        india: bool = Query(True),
+        limit: int = Query(8, ge=1, le=8),
+    ):
+        try:
+            return search_address_location(q, limit=limit, india_only=india, alt_query=alt)
+        except Exception:
+            return {
+                "online": False,
+                "cached": False,
+                "original_query": q,
+                "corrected_query": q,
+                "corrections": [],
+                "partial_fallback": False,
+                "results": [],
+                "message": "Address lookup service is temporarily unavailable.",
+            }
+
     @app.get("/api/geocode/search")
-    async def geocode_search(q: str = Query("", max_length=300)):
-        return search_address_location(q)
+    def geocode_search(
+        q: str = Query("", max_length=300),
+        india: bool = Query(True),
+        limit: int = Query(8, ge=1, le=8),
+    ):
+        try:
+            return search_address_location(q, limit=limit, india_only=india)
+        except Exception:
+            return {
+                "online": False,
+                "cached": False,
+                "original_query": q,
+                "corrected_query": q,
+                "corrections": [],
+                "partial_fallback": False,
+                "results": [],
+                "message": "Address lookup service is temporarily unavailable.",
+            }
 
     @app.get("/api/geocode/reverse")
-    async def geocode_reverse(lat: float = Query(...), lon: float = Query(...)):
-        return reverse_geocode_location(lat, lon)
+    def geocode_reverse(
+        lat: float = Query(..., ge=-90.0, le=90.0),
+        lon: float = Query(..., ge=-180.0, le=180.0),
+        india: bool = Query(False),
+    ):
+        try:
+            return reverse_geocode_location(lat, lon, india_only=india)
+        except Exception:
+            return {
+                "online": False,
+                "cached": False,
+                "result": None,
+                "message": "Reverse geocoding is temporarily unavailable.",
+            }
+
+    @app.get("/api/geocode/areas")
+    def geocode_areas(
+        lat: float = Query(..., ge=-90.0, le=90.0),
+        lon: float = Query(..., ge=-180.0, le=180.0),
+        pin: str = Query("", max_length=12),
+    ):
+        try:
+            return lookup_area_details(lat=lat, lon=lon, pin=pin)
+        except Exception:
+            return {
+                "cached": False,
+                "pin_status": "unavailable",
+                "nearby_status": "unavailable",
+                "pin_areas": [],
+                "nearby_areas": [],
+            }
 
     return app
 

@@ -19,19 +19,23 @@ class MobileMatch:
 def find_mobile_matches(
     new_mobile: str | None,
     records: Iterable[dict],
+    mobile_index: dict[str, list[dict]] | None = None,
 ) -> list[MobileMatch]:
     """Compare normalized 10-digit mobile against every existing record.
 
-    Never uses fuzzy matching. Returns every matching row across all scanned sheets.
+    Never uses fuzzy matching. Uses an O(1) mobile index when provided or precomputed
+    '_mobile_candidates' on each record. Returns every matching row across scanned sheets.
     """
     target = normalize_single_mobile(new_mobile)
     if len(target) != 10 or not target.isdigit():
         return []
 
+    candidate_records = mobile_index.get(target, []) if mobile_index is not None else records
     matches: list[MobileMatch] = []
-    for rec in records:
-        existing_raw = rec.get("Mob. No.")
-        candidates = normalize_mobile_candidates(existing_raw)
+    for rec in candidate_records:
+        candidates = rec.get("_mobile_candidates")
+        if candidates is None:
+            candidates = normalize_mobile_candidates(rec.get("Mob. No."))
         if target in candidates:
             matches.append(
                 MobileMatch(

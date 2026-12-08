@@ -78,8 +78,8 @@ def test_workbook_unavailable_and_upload_workflow(tmp_path: Path):
 def test_submission_flows_and_restart_persistence(tmp_path: Path):
     client, manager = _make_client(tmp_path, with_workbook=True)
 
-    # 1. Duplicate mobile blocked
-    dup_mob = client.post("/api/submit", json={
+    # 1. Matching mobile with a DIFFERENT address is NOT flagged (address-only matching)
+    diff_addr = client.post("/api/check", json={
         "salutation": "Mr.",
         "customer": "Other Person",
         "address": "House 99, Sector 12, Noida",
@@ -87,10 +87,9 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "sales_person": "Bir Singh",
         "date": "28-11-2026",
     }).json()
-    assert dup_mob["ok"] is False
-    assert dup_mob["status"] == "mobile_duplicate"
+    assert diff_addr["status"] == "clear"
 
-    # 2. Address + Same Salesperson blocked
+    # 2. Matching address under same OR different salesperson is blocked as address_duplicate
     dup_addr = client.post("/api/submit", json={
         "salutation": "Mr.",
         "customer": "Different Name",
@@ -102,8 +101,8 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
     assert dup_addr["ok"] is False
     assert dup_addr["status"] == "address_duplicate"
 
-    # 3. Ownership conflict requires manual review
-    conflict = client.post("/api/submit", json={
+    # 3. Matching address under a DIFFERENT salesperson is still blocked strictly by address
+    dup_addr_diff_sp = client.post("/api/submit", json={
         "salutation": "Mr.",
         "customer": "Different Name",
         "address": "H.No 25, Blk B, Civil Lines, Allahabad",
@@ -112,8 +111,9 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "date": "28-11-2026",
         "confirm_manual_review": False,
     }).json()
-    assert conflict["ok"] is False
-    assert conflict["status"] == "ownership_conflict"
+    assert dup_addr_diff_sp["ok"] is False
+    assert dup_addr_diff_sp["status"] == "address_duplicate"
+    assert dup_addr_diff_sp["duplicate_check"]["address_matches"][0]["record"]["Sales Person"] == "Sukhdev"
 
     # 4. Unique customer inserted cleanly
     ok_resp = client.post("/api/submit", json={
@@ -169,4 +169,4 @@ def test_simultaneous_duplicate_submission_blocked_by_lock(tmp_path: Path):
         r1, r2 = list(pool.map(lambda _: _send(), range(2)))
 
     statuses = sorted([r1["status"], r2["status"]])
-    assert statuses == ["inserted", "mobile_duplicate"]
+    assert statuses == ["address_duplicate", "inserted"]

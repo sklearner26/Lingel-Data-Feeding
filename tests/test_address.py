@@ -65,19 +65,21 @@ def test_different_block_or_sector_not_strong_match():
 
 
 def test_city_only_does_not_false_flag_duplicate():
-    score, _, _ = compute_address_similarity("Chandigarh", "Chandigarh")
-    assert score == 0.0
+    score, ms, _ = compute_address_similarity("Chandigarh", "Chandigarh")
+    assert score < 85.0
+    assert ms["tier"] == "weak"
 
-    score2, _, _ = compute_address_similarity("Chandigarh", "Sector 28, Chandigarh")
-    assert score2 == 0.0
+    score2, ms2, _ = compute_address_similarity("Chandigarh", "Sector 28, Chandigarh")
+    assert score2 < 85.0
+    assert ms2["tier"] == "weak"
 
 
-def test_same_address_same_vs_different_salesperson():
+def test_same_address_ignores_salesperson_and_returns_record_details():
     records = [
         _rec(50, "Amit Sareen", "H.N.-A3/210, Tower-5, Silver City, Sector-93, Noida", "Bir Singh", "9810169596"),
     ]
 
-    # Same address + same salesperson (new mobile) -> hard duplicate block
+    # Same address + same salesperson -> address_duplicate
     same_sp = run_duplicate_detection(
         customer="Amit Sareen",
         address="A3/210 Tower 5 Silver City Sec-93 Noida",
@@ -89,7 +91,8 @@ def test_same_address_same_vs_different_salesperson():
     assert same_sp.status == "address_duplicate"
     assert same_sp.blocked is True
 
-    # Same address + DIFFERENT salesperson (new mobile) -> ownership conflict requiring review
+    # Same address + different salesperson -> STILL address_duplicate (strict address-only matching),
+    # while returning original Sales Person & Customer in record details
     diff_sp = run_duplicate_detection(
         customer="Suresh Sareen",
         address="A3/210 Tower 5 Silver City Sec-93 Noida",
@@ -98,9 +101,10 @@ def test_same_address_same_vs_different_salesperson():
         sales_person="Rajat Jain",
         records=records,
     )
-    assert diff_sp.status == "ownership_conflict"
-    assert diff_sp.requires_manual_review is True
-    assert diff_sp.blocked is False
+    assert diff_sp.status == "address_duplicate"
+    assert diff_sp.blocked is True
+    assert diff_sp.address_matches[0].record["Sales Person"] == "Bir Singh"
+    assert diff_sp.address_matches[0].record["Customer"] == "Amit Sareen"
 
 
 def test_same_customer_name_different_address_not_flagged():

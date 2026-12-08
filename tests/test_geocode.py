@@ -163,3 +163,74 @@ def test_submit_saves_original_standardized_lat_lon_and_details(tmp_path: Path):
     entries = json.loads(saved_file.read_text(encoding="utf-8"))
     assert len(entries) == 1
     assert entries[0]["location_details"]["postcode"] == "121001"
+
+
+def test_geocode_proxy_endpoint_returns_up_to_8_without_bbox_and_handles_timeout(monkeypatch, tmp_path: Path):
+    geocode_service.clear_geocode_cache()
+    captured_params: list[dict] = []
+
+    sample_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "geometry": {"type": "Point", "coordinates": [77.30 + i * 0.01, 28.50 + i * 0.01]},
+                "properties": {
+                    "name": f"Sector {60 + i}",
+                    "city": "Noida",
+                    "state": "Uttar Pradesh",
+                    "country": "India",
+                    "countrycode": "IN",
+                },
+            }
+            for i in range(10)
+        ],
+    }
+
+    class _MockResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return sample_geojson
+
+    orig_get = httpx.Client.get
+
+    def _mock_get(self, url, params=None, **kwargs):
+        url_str = str(url)
+        if "photon" in url_str or "nominatim" in url_str:
+            captured_params.append(dict(params or {}))
+            return _MockResp()
+        return orig_get(self, url, params=params, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "get", _mock_get)
+
+    manager = WorkbookManager(excel_path=tmp_path / "missing.xlsx", data_dir=tmp_path)
+    client = TestClient(create_app(manager=manager))
+
+    r = client.get("/api/geocode", params={"q": "Noida Sec 62", "india": "true", "limit": 8})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["online"] is True
+    assert body["original_query"] == "Noida Sec 62"
+    assert "Sector 62" in body["corrected_query"]
+    assert len(body["results"]) == 8
+    assert captured_params and "bbox" not in captured_params[0]
+
+    # Timeout triggers clean generic response without leaking internal exceptions
+    geocode_service.clear_geocode_cache()
+
+    def _timeout_get(self, url, params=None, **kwargs):
+        url_str = str(url)
+        if "photon" in url_str or "nominatim" in url_str:
+            raise httpx.ReadTimeout("simulated internal photon socket detail")
+        return orig_get(self, url, params=params, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "get", _timeout_get)
+    r_err = client.get("/api/geocode", params={"q": "Sector 18 Noida"})
+    assert r_err.status_code == 200
+    err_body = r_err.json()
+    assert err_body["online"] is False
+    assert err_body["results"] == []
+    assert "timed out" in err_body["message"].lower()
+    assert "ReadTimeout" not in err_body["message"]
+    assert "socket" not in err_body["message"]

@@ -6,6 +6,8 @@ policies with lightweight requests, in-memory TTL caching, and graceful offline 
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -13,6 +15,8 @@ from typing import Any
 
 import httpx
 from rapidfuzz import fuzz, process
+
+logger = logging.getLogger("smart_quotation.geocode")
 
 from backend.config import (
     GEOCODE_CACHE_TTL_SECONDS,
@@ -216,14 +220,14 @@ def _is_indian_feature(props: dict[str, Any]) -> bool:
     return True
 
 
-def _parse_photon_feature(feature: dict[str, Any]) -> dict[str, Any] | None:
+def _parse_photon_feature(feature: dict[str, Any], india_only: bool = True) -> dict[str, Any] | None:
     geom = feature.get("geometry") or {}
     coords = geom.get("coordinates") or []
     if len(coords) < 2:
         return None
     lon, lat = float(coords[0]), float(coords[1])
     props = feature.get("properties") or {}
-    if not _is_indian_feature(props):
+    if india_only and not _is_indian_feature(props):
         return None
 
     accuracy, zoom = _classify_photon_accuracy(props)
@@ -235,8 +239,17 @@ def _parse_photon_feature(feature: dict[str, Any]) -> dict[str, Any] | None:
     district = str(props.get("county") or props.get("district") or "").strip()
     state = str(props.get("state") or "").strip()
     postcode = str(props.get("postcode") or "").strip()
-    locality = str(props.get("locality") or props.get("district") or "").strip()
-    street = str(props.get("street") or "").strip()
+    locality = str(
+        props.get("locality")
+        or props.get("district")
+        or (props.get("name") if props.get("osm_value") in {"suburb", "neighbourhood"} else "")
+        or ""
+    ).strip()
+    street = str(
+        props.get("street")
+        or (props.get("name") if props.get("osm_key") == "highway" else "")
+        or ""
+    ).strip()
     name = str(props.get("name") or "").strip()
     housenumber = str(props.get("housenumber") or "").strip()
 
@@ -248,6 +261,7 @@ def _parse_photon_feature(feature: dict[str, Any]) -> dict[str, Any] | None:
         "lat": round(lat, 6),
         "lon": round(lon, 6),
         "zoom": zoom,
+        "name": name,
         "display_name": ", ".join(display_bits),
         "formatted_address": formatted,
         "accuracy": accuracy,
@@ -264,22 +278,29 @@ def _parse_photon_feature(feature: dict[str, Any]) -> dict[str, Any] | None:
             "district": district,
             "state": state,
             "postcode": postcode,
-            "country": str(props.get("country") or "India"),
+            "country": str(props.get("country") or ("India" if india_only else "")),
             "osm_key": str(props.get("osm_key") or ""),
             "osm_value": str(props.get("osm_value") or ""),
         },
     }
 
 
-def _query_photon(client: httpx.Client, q: str, limit: int = 8) -> list[dict[str, Any]]:
-    params = {
+def _query_photon(
+    client: httpx.Client,
+    q: str,
+    limit: int = 8,
+    india_only: bool = True,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {
         "q": q,
         "limit": limit,
         "lang": "en",
-        "lat": INDIA_BIAS_LAT,
-        "lon": INDIA_BIAS_LON,
-        "location_bias_scale": 0.5,
     }
+    if india_only:
+        # Lightweight India center bias without heavy bounding-box filters
+        params["lat"] = INDIA_BIAS_LAT
+        params["lon"] = INDIA_BIAS_LON
+        params["location_bias_scale"] = 0.5
     resp = client.get(PHOTON_SEARCH_URL, params=params)
     resp.raise_for_status()
     payload = resp.json()
@@ -287,20 +308,121 @@ def _query_photon(client: httpx.Client, q: str, limit: int = 8) -> list[dict[str
     parsed: list[dict[str, Any]] = []
     seen_labels: set[str] = set()
     for feat in features:
-        item = _parse_photon_feature(feat)
+        item = _parse_photon_feature(feat, india_only=india_only)
         if item and item["formatted_address"].lower() not in seen_labels:
             seen_labels.add(item["formatted_address"].lower())
             parsed.append(item)
     return parsed
 
 
-def search_address_location(query: str, limit: int = 5) -> dict[str, Any]:
-    """Search Photon (OpenStreetMap) for up to 5 Indian address candidates with typo tolerance & caching."""
+def _parse_nominatim_item(item: dict[str, Any], india_only: bool = True) -> dict[str, Any] | None:
+    addr = item.get("address") or {}
+    cc = str(addr.get("country_code") or "").upper()
+    if india_only and cc and cc != "IN":
+        return None
+    lat_raw = item.get("lat")
+    lon_raw = item.get("lon")
+    if lat_raw is None or lon_raw is None:
+        return None
+    lat, lon = float(lat_raw), float(lon_raw)
+
+    housenumber = str(addr.get("house_number") or "").strip()
+    street = str(addr.get("road") or "").strip()
+    locality = str(
+        addr.get("suburb")
+        or addr.get("neighbourhood")
+        or addr.get("city_district")
+        or addr.get("quarter")
+        or addr.get("village")
+        or ""
+    ).strip()
+    city = str(addr.get("city") or addr.get("town") or addr.get("state_district") or addr.get("county") or "").strip()
+    district = str(addr.get("county") or addr.get("state_district") or "").strip()
+    state = str(addr.get("state") or "").strip()
+    postcode = str(addr.get("postcode") or "").strip()
+    name = str(item.get("name") or "").strip()
+
+    parts: list[str] = []
+    for p in (name, housenumber, street, locality, city, state, postcode):
+        if p and p.lower() not in {x.lower() for x in parts}:
+            parts.append(p)
+    formatted = ", ".join(parts)
+    if not formatted:
+        return None
+
+    accuracy = "Exact Building / Street" if housenumber else ("Street / Place Level" if street else ("Locality / Sector Level" if locality else "City / District Level"))
+    zoom = 17 if housenumber else (16 if street else (14 if locality else 12))
+    return {
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "zoom": zoom,
+        "name": name,
+        "display_name": str(item.get("display_name") or formatted),
+        "formatted_address": formatted,
+        "accuracy": accuracy,
+        "city": city,
+        "district": district,
+        "state": state,
+        "postcode": postcode,
+        "location_details": {
+            "name": name,
+            "housenumber": housenumber,
+            "street": street,
+            "locality": locality,
+            "city": city,
+            "district": district,
+            "state": state,
+            "postcode": postcode,
+            "country": str(addr.get("country") or ("India" if india_only else "")),
+            "osm_key": str(item.get("category") or ""),
+            "osm_value": str(item.get("type") or ""),
+        },
+    }
+
+
+def _query_nominatim(
+    client: httpx.Client,
+    q: str,
+    limit: int = 8,
+    india_only: bool = True,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {
+        "q": q,
+        "format": "jsonv2",
+        "addressdetails": 1,
+        "limit": limit,
+        "accept-language": "en",
+    }
+    if india_only:
+        params["countrycodes"] = "in"
+    resp = client.get("https://nominatim.openstreetmap.org/search", params=params)
+    resp.raise_for_status()
+    items = resp.json() or []
+    parsed: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+    for entry in items:
+        item = _parse_nominatim_item(entry, india_only=india_only)
+        if item and item["formatted_address"].lower() not in seen_labels:
+            seen_labels.add(item["formatted_address"].lower())
+            parsed.append(item)
+    return parsed
+
+
+def search_address_location(
+    query: str,
+    limit: int = 8,
+    india_only: bool = True,
+    alt_query: str = "",
+) -> dict[str, Any]:
+    """Search Photon (OpenStreetMap) server-side with automatic Nominatim fallback & caching."""
+    t0 = time.monotonic()
     raw = " ".join((query or "").strip().split())
+    alt_clean = " ".join((alt_query or "").strip().split())
     if not raw or len(raw) < 2:
         return {
             "online": True,
             "cached": False,
+            "original_query": raw,
             "corrected_query": raw,
             "corrections": [],
             "partial_fallback": False,
@@ -308,57 +430,117 @@ def search_address_location(query: str, limit: int = 5) -> dict[str, Any]:
             "message": "Enter at least 2 characters to search addresses.",
         }
 
-    safe_limit = max(1, min(limit, 5))
+    safe_limit = max(1, min(limit, 8))
     corrected_query, corrections = preprocess_address_for_search(raw)
     search_text = corrected_query or raw
-    cache_key = f"search:{safe_limit}:{search_text.lower()}"
+    cache_key = f"search:{safe_limit}:{'IN' if india_only else 'ALL'}:{search_text.lower()}:{alt_clean.lower()}"
 
     cached = _cache_get(cache_key)
     if cached is not None:
+        logger.info("geocode search cache=hit len=%d results=%d", len(raw), len(cached.get("results", [])))
         return {
             **cached,
             "cached": True,
+            "original_query": raw,
             "corrections": corrections,
             "corrected_query": search_text,
         }
 
     partial_fallback = False
-    try:
-        with httpx.Client(timeout=GEOCODE_TIMEOUT_SECONDS, headers=HEADERS) as client:
-            results = _query_photon(client, search_text, limit=8)
+    provider = "photon"
+    results: list[dict[str, Any]] = []
+    seen_coords: set[str] = set()
+    photon_err_type: str | None = None
+
+    def _merge(items: list[dict[str, Any]]) -> None:
+        for item in items:
+            key = f"{item['lat']:.4f},{item['lon']:.4f}|{item['formatted_address'].lower()}"
+            if key not in seen_coords:
+                seen_coords.add(key)
+                results.append(item)
+
+    photon_timeout = min(GEOCODE_TIMEOUT_SECONDS, 4.5)
+    with httpx.Client(timeout=photon_timeout, headers=HEADERS) as client:
+        try:
+            _merge(_query_photon(client, search_text, limit=8, india_only=india_only))
+            if alt_clean and alt_clean.lower() != search_text.lower() and len(results) < safe_limit:
+                alt_norm, _ = preprocess_address_for_search(alt_clean)
+                _merge(_query_photon(client, alt_norm or alt_clean, limit=8, india_only=india_only))
             if not results:
                 for fq in _fallback_queries(search_text):
-                    results = _query_photon(client, fq, limit=8)
-                    if results:
+                    found = _query_photon(client, fq, limit=8, india_only=india_only)
+                    if found:
+                        _merge(found)
                         partial_fallback = True
                         break
-    except Exception as exc:
+        except httpx.TimeoutException:
+            photon_err_type = "timeout"
+            logger.warning("geocode search photon=timeout len=%d", len(raw))
+        except Exception:
+            photon_err_type = "unavailable"
+            logger.warning("geocode search photon=unavailable len=%d", len(raw))
+
+        # Automatic server-side Nominatim fallback if Photon timed out, errored, or returned empty
+        if not results:
+            try:
+                nom_items = _query_nominatim(client, search_text, limit=8, india_only=india_only)
+                if not nom_items and alt_clean and alt_clean.lower() != search_text.lower():
+                    alt_norm, _ = preprocess_address_for_search(alt_clean)
+                    nom_items = _query_nominatim(client, alt_norm or alt_clean, limit=8, india_only=india_only)
+                if nom_items:
+                    _merge(nom_items)
+                    provider = "nominatim"
+                    photon_err_type = None
+            except httpx.TimeoutException:
+                if photon_err_type is None:
+                    photon_err_type = "timeout"
+                logger.warning("geocode search nominatim=timeout len=%d", len(raw))
+            except Exception:
+                if photon_err_type is None:
+                    photon_err_type = "unavailable"
+                logger.warning("geocode search nominatim=unavailable len=%d", len(raw))
+
+    if not results and photon_err_type is not None:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.warning("geocode search status=%s ms=%d len=%d", photon_err_type, elapsed_ms, len(raw))
+        err_msg = (
+            "Address search timed out while contacting OpenStreetMap services. Core offline checking still works."
+            if photon_err_type == "timeout"
+            else "OpenStreetMap address search is temporarily unavailable. Core offline checking still works."
+        )
         return {
             "online": False,
             "cached": False,
+            "original_query": raw,
             "corrected_query": search_text,
             "corrections": corrections,
             "partial_fallback": False,
             "results": [],
-            "message": (
-                f"Photon map search unavailable offline or timed out ({type(exc).__name__}). "
-                f"Core offline validation still works."
-            ),
+            "message": err_msg,
         }
 
     top_results = results[:safe_limit]
     if top_results:
+        source_label = "OpenStreetMap Nominatim (fallback)" if provider == "nominatim" else "OpenStreetMap Photon"
         msg = (
             f"Matched locality level ({len(top_results)} candidate(s)) — house/plot number is not invented."
             if partial_fallback
-            else f"Found {len(top_results)} matching location(s) via OpenStreetMap Photon."
+            else f"Found {len(top_results)} matching location(s) via {source_label}."
         )
     else:
-        msg = "No matching location found in India. Try including locality, city, or PIN code."
+        msg = (
+            "No matching location found in India. Try including locality, city, or PIN code."
+            if india_only
+            else "No matching location found. Try including locality, city, or postal code."
+        )
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    logger.info("geocode search status=ok provider=%s cache=miss ms=%d results=%d", provider, elapsed_ms, len(top_results))
 
     response_payload = {
         "online": True,
         "cached": False,
+        "original_query": raw,
         "corrected_query": search_text,
         "corrections": corrections,
         "partial_fallback": partial_fallback,
@@ -369,40 +551,69 @@ def search_address_location(query: str, limit: int = 5) -> dict[str, Any]:
     return response_payload
 
 
-def reverse_geocode_location(lat: float, lon: float) -> dict[str, Any]:
-    """Reverse-geocode a map pin coordinate into a structured Indian address via Photon."""
+def reverse_geocode_location(lat: float, lon: float, india_only: bool = False) -> dict[str, Any]:
+    """Reverse-geocode a map pin coordinate into a structured address via Photon + Nominatim fallback."""
+    t0 = time.monotonic()
     rlat = round(float(lat), 5)
     rlon = round(float(lon), 5)
-    cache_key = f"rev:{rlat}:{rlon}"
+    cache_key = f"rev:{'IN' if india_only else 'ALL'}:{rlat}:{rlon}"
 
     cached = _cache_get(cache_key)
     if cached is not None:
+        logger.info("geocode reverse cache=hit")
         return {**cached, "cached": True}
 
-    params = {"lat": rlat, "lon": rlon, "lang": "en"}
-    try:
-        with httpx.Client(timeout=GEOCODE_TIMEOUT_SECONDS, headers=HEADERS) as client:
-            resp = client.get(PHOTON_REVERSE_URL, params=params)
+    result = None
+    err_type: str | None = None
+    timeout = min(GEOCODE_TIMEOUT_SECONDS, 4.5)
+
+    with httpx.Client(timeout=timeout, headers=HEADERS) as client:
+        try:
+            resp = client.get(PHOTON_REVERSE_URL, params={"lat": rlat, "lon": rlon, "lang": "en"})
             resp.raise_for_status()
             payload = resp.json()
-    except Exception as exc:
+            for feat in payload.get("features") or []:
+                parsed = _parse_photon_feature(feat, india_only=india_only)
+                if parsed:
+                    parsed["lat"] = round(float(lat), 6)
+                    parsed["lon"] = round(float(lon), 6)
+                    result = parsed
+                    break
+        except httpx.TimeoutException:
+            err_type = "timeout"
+        except Exception:
+            err_type = "unavailable"
+
+        if result is None:
+            try:
+                resp = client.get(
+                    "https://nominatim.openstreetmap.org/reverse",
+                    params={"format": "jsonv2", "addressdetails": 1, "lat": rlat, "lon": rlon, "accept-language": "en"},
+                )
+                resp.raise_for_status()
+                nom_data = resp.json()
+                parsed_nom = _parse_nominatim_item(nom_data, india_only=india_only) if isinstance(nom_data, dict) else None
+                if parsed_nom:
+                    parsed_nom["lat"] = round(float(lat), 6)
+                    parsed_nom["lon"] = round(float(lon), 6)
+                    result = parsed_nom
+                    err_type = None
+            except httpx.TimeoutException:
+                if err_type is None:
+                    err_type = "timeout"
+            except Exception:
+                if err_type is None:
+                    err_type = "unavailable"
+
+    if result is None and err_type is not None:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.warning("geocode reverse status=%s ms=%d", err_type, elapsed_ms)
         return {
             "online": False,
             "cached": False,
             "result": None,
-            "message": f"Photon reverse geocoding unavailable ({type(exc).__name__}).",
+            "message": "Reverse geocoding is temporarily unavailable or timed out.",
         }
-
-    features = payload.get("features") or []
-    result = None
-    for feat in features:
-        parsed = _parse_photon_feature(feat)
-        if parsed:
-            # Preserve exact pin coordinates chosen by the user
-            parsed["lat"] = round(float(lat), 6)
-            parsed["lon"] = round(float(lon), 6)
-            result = parsed
-            break
 
     if result is None:
         return {
@@ -412,6 +623,8 @@ def reverse_geocode_location(lat: float, lon: float) -> dict[str, Any]:
             "message": "No address details found at this pin coordinate; coordinates preserved.",
         }
 
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    logger.info("geocode reverse status=ok cache=miss ms=%d", elapsed_ms)
     out = {
         "online": True,
         "cached": False,
@@ -419,4 +632,80 @@ def reverse_geocode_location(lat: float, lon: float) -> dict[str, Any]:
         "message": "Location resolved from adjusted map pin.",
     }
     _cache_set(cache_key, out)
+    return out
+
+
+def lookup_area_details(lat: float, lon: float, pin: str = "") -> dict[str, Any]:
+    """Best-effort server-side lookup for India Post PIN offices & nearby localities."""
+    clean_pin = re.sub(r"\D", "", str(pin or ""))[:6]
+    rlat = round(float(lat), 4)
+    rlon = round(float(lon), 4)
+    cache_key = f"areas:{clean_pin}:{rlat}:{rlon}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return {**cached, "cached": True}
+
+    pin_areas: list[dict[str, str]] = []
+    nearby_areas: list[dict[str, Any]] = []
+    pin_status = "unavailable"
+    nearby_status = "unavailable"
+
+    with httpx.Client(timeout=min(GEOCODE_TIMEOUT_SECONDS, 5.0), headers=HEADERS) as client:
+        if len(clean_pin) == 6:
+            try:
+                r = client.get(f"https://api.postalpincode.in/pincode/{clean_pin}")
+                r.raise_for_status()
+                j = r.json()
+                po = (j[0].get("PostOffice") if isinstance(j, list) and j else None) or []
+                pin_areas = [
+                    {
+                        "name": str(p.get("Name") or ""),
+                        "query": ", ".join(
+                            x for x in (p.get("Name"), p.get("District"), p.get("State")) if x
+                        ),
+                    }
+                    for p in po
+                    if p.get("Name")
+                ]
+                pin_status = "ok"
+            except Exception:
+                pin_status = "unavailable"
+        else:
+            pin_status = "none"
+
+        try:
+            ql = (
+                f'[out:json][timeout:8];node["place"~"suburb|neighbourhood|quarter|village|locality|town|hamlet"]'
+                f'["name"](around:3000,{rlat},{rlon});out 30;'
+            )
+            r = client.post(
+                "https://overpass-api.de/api/interpreter",
+                data={"data": ql},
+            )
+            r.raise_for_status()
+            j = r.json()
+            els = []
+            cos_lat = math.cos(math.radians(rlat))
+            for e in j.get("elements") or []:
+                name = (e.get("tags") or {}).get("name")
+                elat = e.get("lat")
+                elon = e.get("lon")
+                if name and elat is not None and elon is not None:
+                    d = math.hypot(float(elat) - rlat, (float(elon) - rlon) * cos_lat)
+                    els.append({"name": str(name), "lat": float(elat), "lon": float(elon), "_d": d})
+            els.sort(key=lambda x: x["_d"])
+            nearby_areas = [{"name": e["name"], "lat": e["lat"], "lon": e["lon"]} for e in els[:25]]
+            nearby_status = "ok"
+        except Exception:
+            nearby_status = "unavailable"
+
+    out = {
+        "cached": False,
+        "pin_status": pin_status,
+        "nearby_status": nearby_status,
+        "pin_areas": pin_areas,
+        "nearby_areas": nearby_areas,
+    }
+    if pin_status == "ok" or nearby_status == "ok":
+        _cache_set(cache_key, out)
     return out

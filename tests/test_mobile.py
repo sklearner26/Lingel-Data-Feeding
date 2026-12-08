@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from backend.matching.duplicate_engine import run_duplicate_detection
+from backend.matching.mobile_matcher import find_mobile_matches
 from backend.matching.normalizer import normalize_mobile_candidates
 from backend.validators.mobile_validator import validate_indian_mobile
 
@@ -55,31 +56,24 @@ def test_mobile_exact_match_same_and_different_customer_and_salesperson():
         _make_record(120, "Third Row", "9818291893 - 9953530027", "Pankaj Chawla"),
     ]
 
-    # Different customer & different salesperson, same mobile -> must return ALL matching rows & block
+    # Unit helper find_mobile_matches still normalizes single and multi-number cells
+    mob_hits = find_mobile_matches("9876141557", records)
+    assert [m.row_number for m in mob_hits] == [2, 99]
+
+    mob_multi = find_mobile_matches("9953530027", records)
+    assert [m.row_number for m in mob_multi] == [120]
+
+    # Address-only duplicate detection ignores mobile numbers when addresses differ
     res = run_duplicate_detection(
-        customer="Completely Different Person",
+        customer="Sumit Kumar",
         address="Completely Different Address, Mumbai",
         mobile="9876141557",
         email="",
-        sales_person="Rajat Jain",
+        sales_person="Sukhdev",
         records=records,
     )
-    assert res.status == "mobile_duplicate"
-    assert res.blocked is True
-    assert [m.row_number for m in res.mobile_matches] == [2, 99]
-
-    # Match second number inside multi-number cell
-    res_multi = run_duplicate_detection(
-        customer="Someone",
-        address="DLF Phase 1, Gurugram",
-        mobile="9953530027",
-        email="",
-        sales_person="Rajat Jain",
-        records=records,
-    )
-    assert res_multi.status == "mobile_duplicate"
-    assert res_multi.blocked is True
-    assert [m.row_number for m in res_multi.mobile_matches] == [120]
+    assert res.status == "clear"
+    assert res.blocked is False
 
 
 def test_empty_or_invalid_mobile_does_not_false_match_blank_rows():

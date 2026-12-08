@@ -19,7 +19,7 @@ from backend.catalog import (
 )
 from backend.excel.excel_writer import append_record_safely
 from backend.excel.workbook_manager import WorkbookManager
-from backend.matching.duplicate_engine import DuplicateCheckResult, run_duplicate_detection
+from backend.matching.duplicate_engine import DuplicateCheckResult, RecordIndex, run_duplicate_detection
 from backend.sheets.google_sheets_reader import GoogleSheetSnapshot, GoogleSheetsReader
 from backend.validators.address_validator import AddressValidationResult, validate_address
 from backend.validators.mobile_validator import validate_indian_mobile
@@ -52,7 +52,9 @@ def _serialize_duplicate_result(res: DuplicateCheckResult) -> dict[str, Any]:
         "summary": res.summary,
         "mobile_matches": [asdict(m) for m in res.mobile_matches],
         "address_matches": [asdict(m) for m in res.address_matches],
+        "weak_matches": [asdict(m) for m in res.weak_matches],
         "suspicious_matches": [asdict(s) for s in res.suspicious_matches],
+        "diagnostics": res.diagnostics,
     }
 
 
@@ -196,6 +198,41 @@ class SubmissionService:
     ) -> None:
         self.manager = manager
         self.sheets_reader = sheets_reader
+        self._indexed_cache_key: tuple[Any, ...] | None = None
+        self._indexed_records: list[dict[str, Any]] = []
+        self._record_index: RecordIndex | None = None
+
+    def invalidate_record_index(self) -> None:
+        self._indexed_cache_key = None
+        self._indexed_records = []
+        self._record_index = None
+
+    def _get_indexed_records(
+        self,
+        *,
+        excel_records: list[dict[str, Any]],
+        excel_sig: tuple[int, int],
+        gsheet_snap: GoogleSheetSnapshot | None,
+    ) -> tuple[list[dict[str, Any]], RecordIndex]:
+        gs_connected = bool(gsheet_snap and gsheet_snap.connected)
+        gs_sig = (
+            (id(gsheet_snap), gsheet_snap.total_records, gsheet_snap.fetched_at)
+            if gs_connected and gsheet_snap is not None
+            else None
+        )
+        key = (excel_sig, gs_sig)
+        if self._indexed_cache_key == key and self._record_index is not None:
+            return self._indexed_records, self._record_index
+
+        all_records = _combine_records(
+            excel_records,
+            gsheet_snap.records if gs_connected and gsheet_snap is not None else [],
+        )
+        idx = RecordIndex(all_records)
+        self._indexed_cache_key = key
+        self._indexed_records = all_records
+        self._record_index = idx
+        return all_records, idx
 
     def _get_gsheet_snapshot(self, *, force_refresh: bool = False) -> GoogleSheetSnapshot | None:
         if self.sheets_reader is None or not self.sheets_reader.is_configured():
@@ -233,17 +270,20 @@ class SubmissionService:
             sales_persons = wb_data.sales_persons
             dealers = wb_data.dealers
             excel_records = wb_data.records
+            excel_sig = (wb_data.mtime_ns, wb_data.size_bytes)
             primary_sheet = wb_data.primary_sheet
             total_records = wb_data.primary_record_count
         else:
             sales_persons, dealers = self._fallback_dropdown_lists()
             excel_records = []
+            excel_sig = (0, 0)
             primary_sheet = None
             total_records = 0
 
-        all_records = _combine_records(
-            excel_records,
-            gsheet_snap.records if gsheet_connected and gsheet_snap else [],
+        all_records, record_index = self._get_indexed_records(
+            excel_records=excel_records,
+            excel_sig=excel_sig,
+            gsheet_snap=gsheet_snap,
         )
 
         field_errors, cleaned, addr_validation = _validate_fields(
@@ -257,6 +297,7 @@ class SubmissionService:
             email=cleaned["E-mail"],
             sales_person=cleaned["Sales Person"] or str(payload.get("sales_person") or ""),
             records=all_records,
+            record_index=record_index,
         )
 
         can_insert = (
@@ -293,12 +334,13 @@ class SubmissionService:
         confirm_manual_review = bool(payload.get("confirm_manual_review", False))
 
         with self.manager.get_lock():
-            # Step 11: Re-read latest Excel records from disk & fresh Google Sheet inside lock
+            # Step 11: Re-read latest Excel records from disk inside lock; reuse cached Google Sheets snapshot
             wb_data = self.manager.get_workbook_data(use_cache=False)
-            gsheet_snap = self._get_gsheet_snapshot(force_refresh=True)
-            all_records = _combine_records(
-                wb_data.records,
-                gsheet_snap.records if gsheet_snap and gsheet_snap.connected else [],
+            gsheet_snap = self._get_gsheet_snapshot(force_refresh=False)
+            all_records, record_index = self._get_indexed_records(
+                excel_records=wb_data.records,
+                excel_sig=(wb_data.mtime_ns, wb_data.size_bytes),
+                gsheet_snap=gsheet_snap,
             )
 
             field_errors, cleaned, addr_validation = _validate_fields(
@@ -322,6 +364,7 @@ class SubmissionService:
                 email=cleaned["E-mail"],
                 sales_person=cleaned["Sales Person"],
                 records=all_records,
+                record_index=record_index,
             )
 
             if dup_result.blocked:
@@ -344,7 +387,7 @@ class SubmissionService:
                     "duplicate_check": _serialize_duplicate_result(dup_result),
                 }
 
-            # Step 13-14: Append safely and verify
+            # Step 13-14: Append safely, invalidate/refresh cache & index, and verify
             try:
                 inserted_row, backup_path = append_record_safely(
                     active_path=self.manager.active_path,
@@ -352,6 +395,7 @@ class SubmissionService:
                     target_sheet=wb_data.primary_sheet,
                     record=cleaned,
                 )
+                self.invalidate_record_index()
                 updated_wb = self.manager.get_workbook_data(use_cache=False)
                 verified_location = self._save_verified_location(
                     payload=payload,

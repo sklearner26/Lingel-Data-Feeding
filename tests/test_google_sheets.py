@@ -90,19 +90,22 @@ def test_google_sheet_only_check_and_excel_save_requirement(tmp_path: Path):
     assert st["google_sheet"]["total_records"] == 1
     assert "Abhishek Pathak" in st["sales_persons"]
 
-    # Check detects duplicate from Google Sheet even with no Excel file uploaded
+    # Check detects matching address from Google Sheet even with no Excel file uploaded (address-only matching)
     chk = client.post("/api/check", json={
         "salutation": "Mr.",
-        "customer": "Tarun Gupta",
-        "address": "Sector 17, Faridabad",
-        "mobile": "9810115163",
+        "customer": "Other Customer",
+        "address": "959, Sec-17, Faridabad",
+        "mobile": "9899887766",
         "sales_person": "Bir Singh",
         "date": "07-12-2026",
     }).json()
-    assert chk["status"] == "mobile_duplicate"
+    assert chk["status"] == "address_duplicate"
     assert chk["duplicate_check"]["blocked"] is True
-    assert chk["duplicate_check"]["mobile_matches"][0]["sheet_name"] == "Google Sheet · Start From-67378- Offer No."
-    assert chk["duplicate_check"]["mobile_matches"][0]["row_number"] == 18705
+    assert chk["duplicate_check"]["address_matches"][0]["sheet_name"] == "Google Sheet · Start From-67378- Offer No."
+    assert chk["duplicate_check"]["address_matches"][0]["row_number"] == 18705
+    # Non-address details returned as record info
+    assert chk["duplicate_check"]["address_matches"][0]["record"]["Mob. No."] == "9810115163"
+    assert chk["duplicate_check"]["address_matches"][0]["record"]["Customer"] == "CA Tarun Gupta"
 
     # Submit requires an active Excel workbook to append to
     sub = client.post("/api/submit", json={
@@ -150,23 +153,23 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
     # Historical row should only appear ONCE (not duplicated across Excel + Google Sheet)
     chk_hist = client.post("/api/check", json={
         "customer": "Any",
-        "address": "Sector 10, Noida",
-        "mobile": "9876141557",
+        "address": "House 1, Sector 4, Panchkula",
+        "mobile": "9999999991",
         "sales_person": "Bir Singh",
         "date": "07-12-2026",
     }).json()
-    assert len(chk_hist["duplicate_check"]["mobile_matches"]) == 1
+    assert len(chk_hist["duplicate_check"]["address_matches"]) == 1
 
-    # Newer Google Sheet-only record blocks submit to Excel
+    # Newer Google Sheet-only record blocks submit to Excel by address
     sub_blocked = client.post("/api/submit", json={
-        "customer": "Tarun",
-        "address": "Sector 10, Noida",
-        "mobile": "9810115163",
+        "customer": "Different Customer",
+        "address": "959, Sec-17, Faridabad",
+        "mobile": "9999999992",
         "sales_person": "Bir Singh",
         "date": "07-12-2026",
     }).json()
     assert sub_blocked["ok"] is False
-    assert sub_blocked["status"] == "mobile_duplicate"
+    assert sub_blocked["status"] == "address_duplicate"
 
     # Refresh endpoint works
     ref = client.post("/api/sheets/refresh")
