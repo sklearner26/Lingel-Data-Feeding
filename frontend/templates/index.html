@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Quotation Data Feeding</title>
-  <link rel="stylesheet" href="/static/style.css?v=10" />
+  <link rel="stylesheet" href="/static/style.css?v=13" />
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -43,6 +43,9 @@
       <div class="nav-tabs" role="tablist">
         <button type="button" id="tabEntryBtn" class="nav-tab active" role="tab" aria-selected="true">
           Quotation Entry
+        </button>
+        <button type="button" id="tabAddrBtn" class="nav-tab" role="tab" aria-selected="false">
+          Address Validator
         </button>
         <button type="button" id="tabDataBtn" class="nav-tab" role="tab" aria-selected="false">
           View All Data <span id="allDataCountBadge" class="tab-count">0</span>
@@ -103,33 +106,6 @@
             ></textarea>
             <div id="verifiedPinBanner" class="verified-pin-bar hidden"></div>
             <small class="field-error" id="err-address"></small>
-
-            <!-- Interactive Geolocation & Photon Address Verification Drawer -->
-            <div id="mapDrawer" class="map-drawer hidden">
-              <div class="map-search-wrap">
-                <div class="map-toolbar">
-                  <div class="map-input-box">
-                    <input
-                      type="text"
-                      id="mapSearchInput"
-                      placeholder="Search address, sector, landmark, city or PIN (typo-tolerant)..."
-                      autocomplete="off"
-                      role="combobox"
-                      aria-expanded="false"
-                      aria-controls="mapDropdown"
-                    />
-                    <span id="mapSpinner" class="spinner hidden" aria-label="Searching"></span>
-                  </div>
-                  <button type="button" id="mapSearchBtn" class="btn btn-secondary btn-sm">Search</button>
-                  <button type="button" id="closeMapBtn" class="btn btn-ghost btn-sm">Close</button>
-                </div>
-                <ul id="mapDropdown" class="combo-list hidden" role="listbox"></ul>
-              </div>
-              <div id="mapCorrectionNotice" class="map-correction hidden"></div>
-              <div id="mapStatus" class="map-status">Start typing to see up to 5 real-world addresses, or click/drag the map pin to adjust.</div>
-              <div id="leafletMap" class="leaflet-box"></div>
-              <div id="selectedLocationCard" class="selected-loc-card hidden"></div>
-            </div>
           </div>
         </div>
 
@@ -298,6 +274,77 @@
     </section>
   </main>
 
+  <!-- Dedicated Smart Address Validator Tab -->
+  <section id="addressValidatorView" class="container av-view hidden">
+    <div class="av-wrap">
+      <div class="av-left">
+        <div class="card av-card">
+          <div class="av-card-head">
+            <h3>1. Enter &amp; Correct Address</h3>
+            <button type="button" id="avBackBtn" class="btn-link">Back to Quotation Entry</button>
+          </div>
+          <div class="av-row">
+            <input
+              id="avInput"
+              type="text"
+              placeholder="e.g. nida sectr 62, uttarpradesh"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+            />
+            <button type="button" id="avSearchBtn" class="btn btn-primary">Search</button>
+          </div>
+          <div class="av-chk-row">
+            <label class="av-chk">
+              <input type="checkbox" id="avIndia" checked />
+              <span>Restrict to India</span>
+            </label>
+            <label class="av-chk" title="Keep spelling suggestions visible even after fixing spelling, and show all possible matching locations">
+              <input type="checkbox" id="avKeepAll" checked />
+              <span>Keep showing all spelling &amp; possible locations</span>
+            </label>
+          </div>
+          <div id="avCorr"></div>
+        </div>
+
+        <div class="card av-card">
+          <h3>2. Address Suggestions <span id="avCnt" class="av-note"></span></h3>
+          <div id="avSugs"><div class="av-note">Start typing above or click "Locate &amp; Verify on Map" from Quotation Entry.</div></div>
+          <div id="avDym"></div>
+        </div>
+
+        <div class="card av-card hidden" id="avDetailCard">
+          <h3>3. Validated Address</h3>
+          <div id="avBadge"></div>
+          <div class="av-grid" id="avFields"></div>
+          <div class="av-warn-note" id="avWarn"></div>
+          <div class="av-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="avApplyBtn">Use This Address in Quotation Form</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="avKeepOrigBtn">Keep Original + Attach Coordinates</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="avCopyBtn">Copy JSON</button>
+          </div>
+        </div>
+
+        <div class="card av-card hidden" id="avAreasCard">
+          <h3>Areas in This PIN Code</h3>
+          <div class="av-chips" id="avPinAreas"></div>
+          <h3 style="margin-top:14px;">Nearby Localities (3 km)</h3>
+          <div class="av-chips" id="avNearAreas"></div>
+          <div class="av-note">Click any area chip to jump to it on the map.</div>
+        </div>
+      </div>
+
+      <div class="av-right">
+        <div class="card av-map-card">
+          <div id="avMap" class="av-map"></div>
+          <div class="av-note" style="margin-top:8px;">
+            Click the map or drag the pin to fix the exact spot. Address fields update automatically. Use the layer button (top right of the map) to switch Street / Satellite / OpenStreetMap styles.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- View All Data Explorer -->
   <section id="dataView" class="container data-view hidden">
     <div class="card">
@@ -433,6 +480,6 @@
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     crossorigin=""
   ></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

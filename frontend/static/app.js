@@ -17,13 +17,6 @@
     stagingToken: null,
     addEntityKind: null,
     googleSheetUrl: "",
-    map: null,
-    marker: null,
-    mapDebounceTimer: null,
-    mapSearchCache: new Map(),
-    mapResults: [],
-    mapActiveIdx: -1,
-    selectedLocation: null,
     addressVerification: null,
     originalTypedAddress: "",
     dataPage: 1,
@@ -46,9 +39,11 @@
 
   // Navigation Tabs & Data Explorer
   const tabEntryBtn = document.getElementById("tabEntryBtn");
+  const tabAddrBtn = document.getElementById("tabAddrBtn");
   const tabDataBtn = document.getElementById("tabDataBtn");
   const allDataCountBadge = document.getElementById("allDataCountBadge");
   const entryView = document.getElementById("entryView");
+  const addressValidatorView = document.getElementById("addressValidatorView");
   const dataView = document.getElementById("dataView");
   const dataSearchInput = document.getElementById("dataSearchInput");
   const dataSourceFilter = document.getElementById("dataSourceFilter");
@@ -115,18 +110,28 @@
   const cancelConnectSheetBtn = document.getElementById("cancelConnectSheetBtn");
   const saveConnectSheetBtn = document.getElementById("saveConnectSheetBtn");
 
-  // Map elements
+  // Smart Address Validator Elements
   const locateMapBtn = document.getElementById("locateMapBtn");
-  const mapDrawer = document.getElementById("mapDrawer");
-  const mapSearchInput = document.getElementById("mapSearchInput");
-  const mapSpinner = document.getElementById("mapSpinner");
-  const mapDropdown = document.getElementById("mapDropdown");
-  const mapCorrectionNotice = document.getElementById("mapCorrectionNotice");
-  const mapSearchBtn = document.getElementById("mapSearchBtn");
-  const closeMapBtn = document.getElementById("closeMapBtn");
-  const mapStatus = document.getElementById("mapStatus");
-  const selectedLocationCard = document.getElementById("selectedLocationCard");
   const verifiedPinBanner = document.getElementById("verifiedPinBanner");
+  const avBackBtn = document.getElementById("avBackBtn");
+  const avInput = document.getElementById("avInput");
+  const avSearchBtn = document.getElementById("avSearchBtn");
+  const avIndia = document.getElementById("avIndia");
+  const avKeepAll = document.getElementById("avKeepAll");
+  const avCorr = document.getElementById("avCorr");
+  const avCnt = document.getElementById("avCnt");
+  const avSugs = document.getElementById("avSugs");
+  const avDym = document.getElementById("avDym");
+  const avDetailCard = document.getElementById("avDetailCard");
+  const avBadge = document.getElementById("avBadge");
+  const avFields = document.getElementById("avFields");
+  const avWarn = document.getElementById("avWarn");
+  const avApplyBtn = document.getElementById("avApplyBtn");
+  const avKeepOrigBtn = document.getElementById("avKeepOrigBtn");
+  const avCopyBtn = document.getElementById("avCopyBtn");
+  const avAreasCard = document.getElementById("avAreasCard");
+  const avPinAreas = document.getElementById("avPinAreas");
+  const avNearAreas = document.getElementById("avNearAreas");
 
   function escapeHtml(str) {
     return String(str ?? "")
@@ -1045,13 +1050,10 @@
     }
   });
 
-  // Interactive Photon + Leaflet Address Verification
+  // Smart Address Validator & Interactive Map Verification
   function clearAddressVerification() {
-    state.selectedLocation = null;
     state.addressVerification = null;
     state.originalTypedAddress = "";
-    selectedLocationCard.classList.add("hidden");
-    selectedLocationCard.innerHTML = "";
     verifiedPinBanner.classList.add("hidden");
     verifiedPinBanner.innerHTML = "";
   }
@@ -1079,337 +1081,838 @@
     }
   }
 
-  function ensureMapInitialized() {
-    if (state.map || typeof L === "undefined") return;
-    state.map = L.map("leafletMap").setView([22.9734, 78.6569], 5);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19,
-      attribution: "&copy; OpenStreetMap contributors",
-    }).addTo(state.map);
+  /* ---- Text Helpers ---- */
+  const AV_ABBR = {
+    rd: "road", st: "street", nr: "near", apt: "apartment", sec: "sector", colny: "colony",
+    colni: "colony", nagr: "nagar", ngr: "nagar", mrg: "marg", blk: "block", bldg: "building",
+    flr: "floor", chwk: "chowk", mkt: "market", stn: "station", dist: "district", sq: "square",
+    hwy: "highway", ext: "extension", opp: "opposite",
+  };
+  const AV_STOP = new Set(["india", "bharat"]);
+  const avNormalize = (s) =>
+    String(s || "")
+      .toLowerCase()
+      .replace(/[.,;#()/\\-]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((t) => AV_ABBR[t] || t)
+      .join(" ");
+  const avSkel = (w) =>
+    w
+      .replace(/ph/g, "f")
+      .replace(/kh/g, "k")
+      .replace(/sh|ss/g, "s")
+      .replace(/w/g, "v")
+      .replace(/z/g, "j")
+      .replace(/x/g, "ks")
+      .replace(/(.)\1+/g, "$1")
+      .replace(/[aeiouyh]/g, "");
 
-    state.map.on("click", async (e) => {
-      await handleManualPinAdjustment(e.latlng.lat, e.latlng.lng);
+  function avLev(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (!m) return n;
+    if (!n) return m;
+    let p = Array.from({ length: n + 1 }, (_, i) => i);
+    for (let i = 1; i <= m; i++) {
+      const c = [i];
+      for (let j = 1; j <= n; j++) {
+        c[j] = Math.min(p[j] + 1, c[j - 1] + 1, p[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      }
+      p = c;
+    }
+    return p[n];
+  }
+  const avRatio = (a, b) => {
+    const L = Math.max(a.length, b.length);
+    return L ? 1 - avLev(a, b) / L : 1;
+  };
+  const avTokSim = (a, b) =>
+    a === b ? 1 : Math.max(avRatio(a, b), avSkel(a) && avSkel(b) ? avRatio(avSkel(a), avSkel(b)) * 0.95 : 0);
+
+  /* ---- Vocabulary (Spell Checker) ---- */
+  const AV_VOC = new Map();
+  function avAddVoc(p) {
+    const d = avNormalize(String(p || ""));
+    if (d.length < 3 || /\d/.test(d)) return;
+    AV_VOC.set(d.replace(/ /g, ""), d);
+    if (d.includes(" ")) {
+      d.split(" ").forEach((w) => {
+        if (w.length >= 3) AV_VOC.set(w, w);
+      });
+    }
+  }
+  (
+    "sector|road|street|lane|marg|chowk|market|bazaar|nagar|colony|vihar|enclave|extension|phase|block|plot|flat|house|floor|tower|apartment|society|complex|building|gate|station|airport|hospital|school|college|university|temple|mandir|masjid|church|park|garden|mall|metro|stand|crossing|circle|square|highway|expressway|bypass|flyover|bridge|area|town|city|village|district|tehsil|ward|pocket|main|near|opposite|behind|beside|gali|mohalla|basti|pur|ganj|abad|garh|khurd|kalan|puram|halli|wadi|naka|layout|stage|kunj|kutir|bhawan|niwas|sadan|villa|residency|heights|greens|gardens|estate|arcade|plaza|centre|center|institute|office|gandhi|nehru|patel|shastri|ambedkar|tilak|subhash|bose|azad|bahadur|rajiv|indira|sardar|mahatma|vivekananda|laxmi|lakshmi|ganesh|shiv|hanuman|durga|krishna|radha|sai|ashok|kabir|tagore|rani|raja|maharaj|lal|new|old|east|west|north|south|central|greater|upper|lower|uttar|pradesh|india|" +
+    "delhi|new delhi|noida|greater noida|noida extension|gurugram|gurgaon|faridabad|ghaziabad|mumbai|navi mumbai|thane|pune|nagpur|nashik|aurangabad|kolkata|howrah|chennai|coimbatore|madurai|bengaluru|bangalore|mysuru|mysore|hyderabad|secunderabad|ahmedabad|surat|vadodara|rajkot|jaipur|jodhpur|udaipur|kota|ajmer|bikaner|lucknow|kanpur|varanasi|prayagraj|allahabad|agra|meerut|mathura|gorakhpur|bareilly|aligarh|moradabad|saharanpur|jhansi|patna|gaya|ranchi|jamshedpur|dhanbad|bhopal|indore|jabalpur|gwalior|ujjain|raipur|bilaspur|bhilai|chandigarh|mohali|panchkula|ludhiana|amritsar|jalandhar|patiala|shimla|dehradun|haridwar|rishikesh|haldwani|srinagar|jammu|guwahati|shillong|imphal|aizawl|kohima|agartala|itanagar|gangtok|bhubaneswar|cuttack|puri|visakhapatnam|vijayawada|guntur|tirupati|thiruvananthapuram|kochi|kozhikode|thrissur|mangaluru|hubballi|belagavi|panaji|margao|puducherry|sonipat|panipat|rohtak|hisar|ambala|karnal|kurukshetra|bhiwadi|alwar|sikar|bhilwara|" +
+    "uttar pradesh|madhya pradesh|maharashtra|rajasthan|gujarat|punjab|haryana|bihar|jharkhand|west bengal|odisha|chhattisgarh|karnataka|kerala|tamil nadu|telangana|andhra pradesh|assam|meghalaya|manipur|mizoram|nagaland|tripura|sikkim|arunachal pradesh|himachal pradesh|uttarakhand|jammu kashmir|goa|ladakh|" +
+    "connaught place|karol bagh|lajpat nagar|saket|dwarka|rohini|pitampura|janakpuri|vasant kunj|vasant vihar|hauz khas|nehru place|okhla|mayur vihar|preet vihar|laxmi nagar|shahdara|chandni chowk|paharganj|rajouri garden|punjabi bagh|model town|civil lines|kashmere gate|sarojini nagar|defence colony|greater kailash|malviya nagar|kalkaji|badarpur|sarita vihar|indirapuram|vaishali|vasundhara|kaushambi|raj nagar|crossing republik|sushant lok|golf course road|cyber city|manesar|sohna|botanical garden|pari chowk|knowledge park|jewar|dadri|dankaur|bisrakh|andheri|bandra|borivali|dadar|kurla|powai|juhu|worli|colaba|malad|goregaon|vashi|koregaon park|hinjewadi|kothrud|viman nagar|whitefield|koramangala|indiranagar|jayanagar|electronic city|marathahalli|banjara hills|jubilee hills|gachibowli|madhapur|hitech city|adyar|velachery|salt lake|park street|new town|bodakdev|navrangpura|vastrapur|mansarovar|hazratganj|gomti nagar|aliganj|alambagh|aminabad|kakadeo|george town|katra|tagore town|naini|jhunsi|phaphamau|kydganj|lukerganj|sangam|bamrauli|shivkuti"
+  )
+    .split("|")
+    .forEach(avAddVoc);
+
+  function avTokenCands(t) {
+    if (t.length < 3 || /\d/.test(t) || AV_STOP.has(t)) return [{ w: t, s: 1, keep: true }];
+    if (AV_VOC.has(t)) return [{ w: AV_VOC.get(t), s: 1 }];
+    const out = [];
+    const thr = t.length <= 4 ? 0.7 : 0.65;
+    for (const [k, d] of AV_VOC) {
+      let s = avTokSim(t, k);
+      if (k.startsWith(t) && t.length >= 3) s = Math.max(s, 0.9);
+      if (s >= thr && (k[0] === t[0] || avSkel(k) === avSkel(t))) out.push({ w: d, s });
+    }
+    out.sort((a, b) => b.s - a.s || a.w.length - b.w.length);
+    const seen = new Set();
+    const u = out.filter((o) => !seen.has(o.w) && seen.add(o.w)).slice(0, 4);
+    return u.length ? u : [{ w: t, s: 1, keep: true, unk: true }];
+  }
+
+  function avAnalyze(text) {
+    const toks = avNormalize(text).split(" ").filter(Boolean);
+    const cands = toks.map(avTokenCands);
+    const needs = cands.map((c, i) => !c[0].keep && c[0].w !== toks[i]);
+    const unk = toks.filter((t, i) => cands[i][0].unk);
+    let beam = [{ w: [], s: 0 }];
+    cands.forEach((c) => {
+      beam = beam
+        .flatMap((b) => c.slice(0, 4).map((o) => ({ w: [...b.w, o.w], s: b.s + o.s })))
+        .sort((a, b) => b.s - a.s)
+        .slice(0, 14);
+    });
+    const base = toks.join(" ");
+    const vars = beam
+      .map((b) => ({ w: b.w, text: b.w.join(" "), s: toks.length ? b.s / toks.length : 0 }))
+      .filter((v) => v.text !== base && v.s >= 0.6)
+      .slice(0, 8);
+    return { toks, cands, needs, unk, vars };
+  }
+
+  /* ---- Scoring & Query Variants ---- */
+  function avScore(q, lab) {
+    const qt = avNormalize(q).split(" ").filter((t) => t && !/^\d+$/.test(t) && !AV_STOP.has(t));
+    if (!qt.length) return 0;
+    const ln = avNormalize(lab);
+    const lt = ln.split(" ");
+    const flat = ln.replace(/ /g, "");
+    let sum = 0;
+    qt.forEach((t) => {
+      sum += t.length >= 4 && flat.includes(t) ? 1 : Math.max(...lt.map((l) => avTokSim(t, l)), 0);
+    });
+    return sum / qt.length;
+  }
+
+  function avVariants(q) {
+    const n = avNormalize(q);
+    const noPin = n.replace(/\b\d{6}\b/, "").trim();
+    const noNum = noPin.split(" ").filter((t) => !/^\d+[a-z]?$/.test(t)).join(" ");
+    const noNear = noNum.replace(/\b(near|opposite|behind|beside)\b(\s+\S+){1,2}/, "").replace(/\s+/g, " ").trim();
+    const toks = noNear.split(" ");
+    const out = [n, noNum, noNear];
+    for (let i = 1; i < toks.length - 1 && out.length < 7; i++) out.push(toks.slice(i).join(" "));
+    return [...new Set(out.filter((x) => x && x.length > 2))];
+  }
+
+  /* ---- Geocoders (Photon + Nominatim fallback) ---- */
+  const avFromPhoton = (f) => {
+    const p = f.properties || {};
+    const g = (f.geometry && f.geometry.coordinates) || [79, 22.5];
+    return {
+      lat: g[1],
+      lon: g[0],
+      name: p.name || "",
+      fields: {
+        house: p.housenumber || "",
+        road: p.street || (p.osm_key === "highway" ? p.name : "") || "",
+        locality: p.locality || p.district || (["suburb", "neighbourhood"].includes(p.osm_value) ? p.name : "") || "",
+        city: p.city || p.county || "",
+        state: p.state || "",
+        pin: p.postcode || "",
+      },
+    };
+  };
+
+  const avFromNom = (r) => {
+    const a = r.address || {};
+    return {
+      lat: +r.lat,
+      lon: +r.lon,
+      name: r.name || "",
+      fields: {
+        house: a.house_number || "",
+        road: a.road || "",
+        locality: a.suburb || a.neighbourhood || a.city_district || a.quarter || a.village || "",
+        city: a.city || a.town || a.county || a.state_district || "",
+        state: a.state || "",
+        pin: a.postcode || "",
+      },
+    };
+  };
+
+  const avHouseClean = (h) => String(h || "").replace(/\s*\(from your input\)$/i, "").trim();
+
+  const avLabel = (c) =>
+    [c.name, avHouseClean(c.fields.house), c.fields.road, c.fields.locality, c.fields.city, c.fields.state, c.fields.pin]
+      .filter((x, i, a) => x && a.indexOf(x) === i)
+      .join(", ");
+
+  async function avPhoton(q, india) {
+    const r = await fetch(
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=8&lang=en${india ? "&bbox=68,6,98,36" : ""}`
+    );
+    const j = await r.json();
+    return (j.features || []).filter((f) => !india || f.properties?.countrycode === "IN").map(avFromPhoton);
+  }
+
+  async function avNominatim(q, india) {
+    try {
+      const r = await fetch(
+        `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=6&q=${encodeURIComponent(q)}${
+          india ? "&countrycodes=in" : ""
+        }`
+      );
+      return (await r.json()).map(avFromNom);
+    } catch {
+      return [];
+    }
+  }
+
+  async function avReverse(lat, lon) {
+    try {
+      const j = await (await fetch(`https://photon.komoot.io/reverse?lon=${lon}&lat=${lat}`)).json();
+      if (j.features && j.features[0]) return avFromPhoton(j.features[0]);
+    } catch {
+      // fallback to Nominatim
+    }
+    try {
+      const j = await (
+        await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&lat=${lat}&lon=${lon}`)
+      ).json();
+      if (j.address) return avFromNom(j);
+    } catch {
+      // reverse unavailable
+    }
+    return null;
+  }
+
+  function avCloseAlts(toks) {
+    const groups = [];
+    toks.forEach((t, i) => {
+      if (t.length < 3 || /\d/.test(t) || AV_STOP.has(t)) return;
+      const out = [];
+      for (const [k, d] of AV_VOC) {
+        if (d === t) continue;
+        const s = avTokSim(t, k);
+        const prefixHit = d.startsWith(t + " ") || t.startsWith(d + " ");
+        if (prefixHit || (s >= 0.78 && (k[0] === t[0] || avSkel(k) === avSkel(t)))) {
+          out.push({ w: d, s: prefixHit ? Math.max(s, 0.92) : s });
+        }
+      }
+      out.sort((a, b) => b.s - a.s || a.w.length - b.w.length);
+      const seen = new Set([t]);
+      const alts = out.filter((o) => !seen.has(o.w) && seen.add(o.w)).slice(0, 4);
+      if (alts.length) groups.push({ index: i, token: t, alts });
+    });
+    return groups;
+  }
+
+  async function avFetchCandidates(q, deep, india, collectAll = false) {
+    const vs = avVariants(q);
+    let found = [];
+    let used = vs[0] || q;
+    let firstUsed = null;
+    const limitVariants = collectAll ? (deep ? 5 : 3) : deep ? 7 : 4;
+    for (const v of vs.slice(0, limitVariants)) {
+      let res = await avPhoton(v, india);
+      if ((deep || (collectAll && found.length < 8)) && res.length < 3) {
+        res = res.concat(await avNominatim(v, india));
+      }
+      if (res.length) {
+        if (!firstUsed) firstUsed = v;
+        found = found.concat(res);
+        used = firstUsed;
+        if (!collectAll) break;
+      }
+    }
+    return { list: found, used };
+  }
+
+  const avLearn = (list) =>
+    list.forEach((c) => [c.name, c.fields.road, c.fields.locality, c.fields.city, c.fields.state].forEach(avAddVoc));
+
+  async function avEnrich(an, india) {
+    const todo = an.toks
+      .filter((t, i) => t.length >= 3 && !/\d/.test(t) && (an.needs[i] || an.cands[i][0].unk))
+      .slice(0, 2);
+    for (const t of todo) {
+      try {
+        avLearn(await avPhoton(t, india));
+      } catch {
+        // ignore enrich error
+      }
+    }
+  }
+
+  function avRank(list, qs, maxItems = 10) {
+    const seen = new Set();
+    const n = Math.max(list.length, 1);
+    return list
+      .map((c, i) => ({
+        ...c,
+        sc: Math.min(1, Math.max(...qs.map((q) => avScore(q, avLabel(c)))) * 0.85 + 0.15 * (1 - i / n)),
+      }))
+      .sort((a, b) => b.sc - a.sc)
+      .filter((c) => {
+        const k = c.lat.toFixed(4) + "," + c.lon.toFixed(4);
+        return !seen.has(k) && seen.add(k);
+      })
+      .slice(0, maxItems);
+  }
+
+  /* ---- Multi-layer Leaflet Map (with CARTO -> Esri fallback) ---- */
+  let avMap = null;
+  let avMarker = null;
+  let avAreaLayer = null;
+
+  function ensureAvMapInitialized() {
+    if (avMap || typeof L === "undefined") return;
+    const osma = "© OpenStreetMap contributors";
+    const base = {
+      "Street (CARTO)": L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+        subdomains: "abcd",
+        maxZoom: 19,
+        attribution: osma + " © CARTO",
+      }),
+      "Street (Esri)": L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+        { maxZoom: 19, attribution: "Tiles © Esri" }
+      ),
+      Satellite: L.tileLayer(
+        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        { maxZoom: 19, attribution: "Tiles © Esri" }
+      ),
+      OpenStreetMap: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution: osma,
+      }),
+    };
+    avMap = L.map("avMap", { layers: [base["Street (CARTO)"]] }).setView([22.5, 79], 5);
+    L.control.layers(base).addTo(avMap);
+    let tileErr = 0;
+    base["Street (CARTO)"].on("tileerror", () => {
+      if (++tileErr === 4) {
+        avMap.removeLayer(base["Street (CARTO)"]);
+        base["Street (Esri)"].addTo(avMap);
+      }
+    });
+    avAreaLayer = L.layerGroup().addTo(avMap);
+    avMap.on("click", (e) => avPick(e.latlng.lat, e.latlng.lng));
+  }
+
+  function avPlace(lat, lon, zoom) {
+    ensureAvMapInitialized();
+    if (!avMap) return;
+    if (avMarker) {
+      avMarker.setLatLng([lat, lon]);
+    } else {
+      avMarker = L.marker([lat, lon], { draggable: true }).addTo(avMap);
+      avMarker.on("dragend", () => {
+        const ll = avMarker.getLatLng();
+        avPick(ll.lat, ll.lng);
+      });
+    }
+    avMap.setView([lat, lon], zoom || 16);
+  }
+
+  let avCurQ = "";
+  let avOrigText = "";
+  let avOrigAn = null;
+  let avCurAn = null;
+  let avLastList = [];
+  let avBusy = 0;
+  let avCurrent = null;
+  let avPinAdjusted = false;
+  let avTimer = null;
+
+  async function avPick(lat, lon) {
+    avPlace(lat, lon, avMap && avMap.getZoom() < 15 ? 16 : avMap?.getZoom() || 16);
+    avPinAdjusted = true;
+    const keepAll = Boolean(avKeepAll && avKeepAll.checked);
+    const c = await avReverse(lat, lon);
+    if (c) {
+      c.lat = lat;
+      c.lon = lon;
+      if (!keepAll || !avLastList.length) avLastList = [c];
+      avChoose(c, avCurQ, true, true);
+    } else {
+      const manual = {
+        lat: Number(lat.toFixed(6)),
+        lon: Number(lon.toFixed(6)),
+        name: "Manual Map Pin",
+        fields: { house: "", road: "", locality: "", city: "", state: "", pin: "" },
+      };
+      if (!keepAll || !avLastList.length) avLastList = [manual];
+      avChoose(manual, avCurQ, true, true);
+    }
+  }
+
+  /* ---- Validator Pipeline ---- */
+  async function avProcess(text, o = {}) {
+    const id = ++avBusy;
+    const india = avIndia.checked;
+    const keepAll = Boolean(avKeepAll && avKeepAll.checked);
+    avCurQ = text;
+    let an = avAnalyze(text);
+    avCurAn = an;
+    if (avOrigText) {
+      avOrigAn = avAnalyze(avOrigText);
+    }
+    avRenderCorr();
+    avSugs.innerHTML = '<div class="av-note">Searching…</div>';
+    avDym.innerHTML = "";
+    avCnt.textContent = "";
+    try {
+      const [fc] = await Promise.all([
+        avFetchCandidates(text, o.deep || keepAll, india, keepAll),
+        avEnrich(an, india),
+      ]);
+      if (id !== avBusy) return;
+      an = avAnalyze(text);
+      avCurAn = an;
+      if (avOrigText) {
+        avOrigAn = avAnalyze(avOrigText);
+      }
+      avRenderCorr();
+      let list = fc.list;
+      const qs = [text];
+
+      const extraQueries = [];
+      if ((!o.auto || keepAll) && an.vars.length && an.needs.some(Boolean)) {
+        an.vars.slice(0, keepAll ? 2 : 1).forEach((v) => extraQueries.push(v.text));
+      }
+      if (keepAll && avOrigText && avOrigText !== text) {
+        extraQueries.push(avOrigText);
+        if (avOrigAn && avOrigAn.vars.length) {
+          avOrigAn.vars.slice(0, 2).forEach((v) => extraQueries.push(v.text));
+        }
+      }
+      const uniqueExtras = [...new Set(extraQueries.filter((q) => q && q !== text))].slice(0, keepAll ? 3 : 1);
+      if (uniqueExtras.length) {
+        const extraResults = await Promise.all(
+          uniqueExtras.map((eq) => avFetchCandidates(eq, false, india, keepAll).catch(() => ({ list: [] })))
+        );
+        if (id !== avBusy) return;
+        extraResults.forEach((er, idx) => {
+          list = list.concat(er.list || []);
+          qs.push(uniqueExtras[idx]);
+        });
+      }
+
+      avLearn(list);
+      list = avRank(list, qs, keepAll ? 20 : 10);
+      avLastList = list;
+      avRenderSugs(list, text, fc.used);
+      if (o.auto && list[0]) {
+        avChoose(list[0], text, false, false);
+      }
+    } catch {
+      avSugs.innerHTML = '<div class="av-note">Network error. Check your connection and try again.</div>';
+    }
+  }
+
+  function avSetText(txt) {
+    if (!avOrigText) {
+      avOrigText = avInput.value.trim();
+      avOrigAn = avOrigText ? avAnalyze(avOrigText) : null;
+    }
+    avInput.value = txt;
+    avProcess(txt, { auto: true, deep: true });
+  }
+
+  function avRenderCorr() {
+    const an = avCurAn;
+    const keepAll = Boolean(avKeepAll && avKeepAll.checked);
+    if (!an || !an.toks.length) {
+      avCorr.innerHTML = "";
+      return;
+    }
+    let h = "";
+    if (avOrigText) {
+      h += `<div class="av-note">Original: <span class="av-lnk" id="avRestore">${escapeHtml(avOrigText)}</span> (click to restore)</div>`;
+    }
+
+    const activeNorm = avNormalize(avInput.value.trim());
+    const hasNeeds = an.needs.some(Boolean);
+    const preservedAn = !hasNeeds && keepAll && avOrigAn && avOrigAn.needs.some(Boolean) ? avOrigAn : null;
+    const dispAn = hasNeeds ? an : preservedAn;
+
+    if (!hasNeeds) {
+      h += `<div class="av-ok">✓ Spelling looks good${
+        an.unk.length ? ` <span class="av-note">· not in dictionary, kept as typed: ${escapeHtml(an.unk.join(", "))}</span>` : ""
+      }</div>`;
+    }
+
+    if (dispAn && dispAn.needs.some(Boolean)) {
+      const title = hasNeeds
+        ? "Spelling corrections"
+        : "Spelling suggestions (kept visible — click any to switch)";
+      h += `<div class="av-ctitle">${title}</div>`;
+      dispAn.needs.forEach((n, i) => {
+        if (n) {
+          h += `<div class="av-trow"><span class="av-orig">${escapeHtml(dispAn.toks[i])}</span> &rarr; ${dispAn.cands[i]
+            .map((c) => {
+              const isCur = !hasNeeds && an.toks.includes(c.w);
+              return `<span class="av-chip av-cc${isCur ? " active-var" : ""}" data-src="${
+                dispAn === avOrigAn ? "orig" : "cur"
+              }" data-i="${i}" data-w="${escapeHtml(c.w)}">${escapeHtml(c.w)}</span>`;
+            })
+            .join("")}</div>`;
+        }
+      });
+      if (dispAn.vars.length) {
+        h +=
+          '<div class="av-note" style="margin-top:10px">Full variations (click to apply):</div><div class="av-chips" style="margin-top:4px">' +
+          dispAn.vars
+            .map((v, k) => {
+              const isCur = v.text === activeNorm;
+              return `<span class="av-chip av-vc${isCur ? " active-var" : ""}" data-src="${
+                dispAn === avOrigAn ? "orig" : "cur"
+              }" data-k="${k}">${v.w
+                .map((w, i) => (w !== dispAn.toks[i] ? `<b>${escapeHtml(w)}</b>` : escapeHtml(w)))
+                .join(" ")} <small>${Math.round(v.s * 100)}%</small></span>`;
+            })
+            .join("") +
+          "</div>";
+      }
+    } else if (keepAll && !hasNeeds) {
+      const alts = avCloseAlts(an.toks);
+      if (alts.length) {
+        h += '<div class="av-ctitle">Related / similar spellings (click to try)</div>';
+        alts.forEach((g) => {
+          h += `<div class="av-trow"><span class="av-note">${escapeHtml(g.token)}</span> &rarr; ${g.alts
+            .map((a) => `<span class="av-chip av-cc" data-src="cur" data-i="${g.index}" data-w="${escapeHtml(a.w)}">${escapeHtml(a.w)}</span>`)
+            .join("")}</div>`;
+        });
+      }
+    }
+
+    avCorr.innerHTML = h;
+    avCorr.querySelectorAll(".av-cc").forEach((el) => {
+      el.addEventListener("click", () => {
+        const srcAn = el.dataset.src === "orig" && avOrigAn ? avOrigAn : an;
+        const t2 = srcAn.toks.slice();
+        t2[+el.dataset.i] = el.dataset.w;
+        avSetText(t2.join(" "));
+      });
+    });
+    avCorr.querySelectorAll(".av-vc").forEach((el) => {
+      el.addEventListener("click", () => {
+        const srcAn = el.dataset.src === "orig" && avOrigAn ? avOrigAn : an;
+        avSetText(srcAn.vars[+el.dataset.k].text);
+      });
+    });
+    const r = document.getElementById("avRestore");
+    if (r) {
+      r.addEventListener("click", () => {
+        const o = avOrigText;
+        avOrigText = "";
+        avOrigAn = null;
+        avInput.value = o;
+        avProcess(o, { auto: true, deep: true });
+      });
+    }
+  }
+
+  function avRenderSugs(list, q, used) {
+    avCnt.textContent = list.length ? `(${list.length})` : "";
+    if (!list.length) {
+      avSugs.innerHTML =
+        '<div class="av-note">No match. Try a spelling correction above, fewer words (area + city), or click the map.</div>';
+      return;
+    }
+    if (avNormalize(q) !== used) {
+      avDym.innerHTML = `<div class="av-dym">Full text found nothing, so results are for the simpler search: <b>${escapeHtml(
+        used
+      )}</b></div>`;
+    }
+    avSugs.innerHTML = list
+      .map(
+        (c, i) =>
+          `<div class="av-sug" data-i="${i}"><span class="av-pct">${Math.round(c.sc * 100)}%</span><b>${escapeHtml(
+            c.name || c.fields.road || c.fields.locality || "Place"
+          )}${i === 0 ? '<span class="av-best">best</span>' : ""}</b><small>${escapeHtml(avLabel(c))}</small></div>`
+      )
+      .join("");
+    avSugs.querySelectorAll(".av-sug").forEach((el) => {
+      el.addEventListener("click", () => avChoose(list[+el.dataset.i], avCurQ, false, false));
     });
   }
 
-  async function handleManualPinAdjustment(lat, lon) {
-    placeMarker(lat, lon, 16, "Resolving adjusted pin...");
-    mapStatus.textContent = "Resolving adjusted pin location via Photon...";
-    mapSpinner.classList.remove("hidden");
-    try {
-      const res = await fetch(`/api/geocode/reverse?lat=${lat}&lon=${lon}`);
-      const data = await res.json();
-      if (data.result) {
-        selectLocationItem(data.result, true);
-        mapStatus.textContent = data.message;
-      } else {
-        const fallbackLoc = {
-          lat: Number(lat.toFixed(6)),
-          lon: Number(lon.toFixed(6)),
-          zoom: 16,
-          formatted_address: addressInput.value.trim(),
-          display_name: `Pinned Coordinates (${lat.toFixed(5)}, ${lon.toFixed(5)})`,
-          accuracy: "Manual Map Pin",
-          city: "",
-          district: "",
-          state: "",
-          postcode: "",
-          location_details: { pin_only: true },
-        };
-        selectLocationItem(fallbackLoc, true);
-        mapStatus.textContent = data.message || "Manual coordinates attached.";
+  const AV_FIELDS = [
+    ["house", "House / Plot no."],
+    ["road", "Road / Street"],
+    ["locality", "Locality / Area"],
+    ["city", "City / District"],
+    ["state", "State"],
+    ["pin", "PIN code"],
+  ];
+
+  async function avChoose(c, q, fromMap, pinAdjusted = false) {
+    avCurrent = c;
+    avPinAdjusted = pinAdjusted;
+    avSugs.querySelectorAll(".av-sug").forEach((el, i) => el.classList.toggle("on", avLastList[i] === c));
+    if (!fromMap) avPlace(c.lat, c.lon);
+    if (!c.fields.pin || !c.fields.road) {
+      const r = await avReverse(c.lat, c.lon);
+      if (r) {
+        for (const k in r.fields) {
+          if (!c.fields[k]) c.fields[k] = r.fields[k];
+        }
       }
-    } catch (err) {
-      mapStatus.textContent = `Could not reverse-geocode pin (${err.message}); offline validation still works.`;
-    } finally {
-      mapSpinner.classList.add("hidden");
     }
+    if (!c.fields.house) {
+      const m = avNormalize(avCurQ).match(/^(?:house|plot|flat|no)?\s*(\d+[a-z]?(?:\/\d+)?)\b/);
+      if (m) c.fields.house = m[1] + " (from your input)";
+    }
+    const have = AV_FIELDS.filter(([k]) => c.fields[k]).length;
+    const pct = Math.round((have / AV_FIELDS.length) * 100);
+    const col = pct >= 84 ? "#16a34a" : pct >= 50 ? "#d97706" : "#dc2626";
+    avBadge.innerHTML = `<span class="av-badge" style="background:${col}">${pct}% complete</span>${
+      avPinAdjusted ? ' <span class="badge badge-warn">Pin Adjusted</span>' : ""
+    }`;
+    avFields.innerHTML = AV_FIELDS.map(
+      ([k, n]) => `<span>${n}</span><span class="${c.fields[k] ? "" : "av-miss"}">${escapeHtml(c.fields[k] || "missing")}</span>`
+    ).join("");
+    const w = [];
+    const typed = (avCurQ.match(/\b\d{6}\b/) || [])[0];
+    if (typed && c.fields.pin && typed !== c.fields.pin) {
+      w.push(`PIN mismatch: typed ${typed} but the map says ${c.fields.pin}.`);
+    }
+    const miss = AV_FIELDS.filter(([k]) => !c.fields[k]).map((x) => x[1]);
+    if (miss.length) w.push("Missing details (optional): " + miss.join(", ") + ".");
+    avWarn.textContent = w.join(" ");
+    avDetailCard.classList.remove("hidden");
+    avLoadAreas(c);
   }
 
-  function placeMarker(lat, lon, zoom = 15, popupText = "") {
-    if (!state.map) return;
-    if (state.marker) {
-      state.marker.setLatLng([lat, lon]);
-    } else {
-      state.marker = L.marker([lat, lon], { draggable: true }).addTo(state.map);
-      state.marker.on("dragend", async () => {
-        const pos = state.marker.getLatLng();
-        await handleManualPinAdjustment(pos.lat, pos.lng);
+  async function avLoadAreas(c) {
+    avAreasCard.classList.remove("hidden");
+    if (avAreaLayer) avAreaLayer.clearLayers();
+    avPinAreas.innerHTML = '<span class="av-note">Loading…</span>';
+    avNearAreas.innerHTML = '<span class="av-note">Loading…</span>';
+
+    (async () => {
+      const pin = c.fields.pin;
+      let html = '<span class="av-note">No PIN code found.</span>';
+      if (/^\d{6}$/.test(pin)) {
+        try {
+          const j = await (await fetch("https://api.postalpincode.in/pincode/" + pin)).json();
+          const po = (j[0] && j[0].PostOffice) || [];
+          if (po.length) {
+            html = po
+              .map(
+                (p) =>
+                  `<span class="av-chip" data-geo="${escapeHtml(p.Name + ", " + p.District + ", " + p.State)}">${escapeHtml(
+                    p.Name
+                  )}</span>`
+              )
+              .join("");
+          }
+        } catch {
+          html = '<span class="av-note">PIN lookup unavailable.</span>';
+        }
+      }
+      avPinAreas.innerHTML = html;
+      avPinAreas.querySelectorAll(".av-chip[data-geo]").forEach((el) => {
+        el.addEventListener("click", async () => {
+          const r = await avNominatim(el.dataset.geo, true);
+          const g = r[0] || (await avPhoton(el.dataset.geo, true).catch(() => []))[0];
+          if (g) {
+            avPlace(g.lat, g.lon, 15);
+            avPick(g.lat, g.lon);
+          }
+        });
       });
-    }
-    if (popupText) {
-      state.marker.bindPopup(escapeHtml(popupText)).openPopup();
-    }
-    state.map.setView([lat, lon], zoom);
+    })();
+
+    (async () => {
+      try {
+        const ql = `[out:json][timeout:15];node["place"~"suburb|neighbourhood|quarter|village|locality|town|hamlet"]["name"](around:3000,${c.lat},${c.lon});out 40;`;
+        const j = await (
+          await fetch("https://overpass-api.de/api/interpreter", {
+            method: "POST",
+            body: "data=" + encodeURIComponent(ql),
+          })
+        ).json();
+        const els = (j.elements || [])
+          .map((e) => ({
+            n: e.tags.name,
+            lat: e.lat,
+            lon: e.lon,
+            d: Math.hypot(e.lat - c.lat, (e.lon - c.lon) * Math.cos((c.lat * Math.PI) / 180)),
+          }))
+          .sort((a, b) => a.d - b.d);
+        els.forEach((e) => avAddVoc(e.n));
+        avNearAreas.innerHTML = els.length
+          ? els.map((e, i) => `<span class="av-chip" data-i="${i}">${escapeHtml(e.n)}</span>`).join("")
+          : '<span class="av-note">None found in OpenStreetMap.</span>';
+        if (avAreaLayer && typeof L !== "undefined") {
+          els.forEach((e) =>
+            L.circleMarker([e.lat, e.lon], { radius: 5, color: "#d97706", weight: 2, fillOpacity: 0.5 })
+              .bindTooltip(e.n)
+              .addTo(avAreaLayer)
+          );
+        }
+        avNearAreas.querySelectorAll(".av-chip[data-i]").forEach((el) => {
+          el.addEventListener("click", () => {
+            const e = els[+el.dataset.i];
+            if (e) avPick(e.lat, e.lon);
+          });
+        });
+      } catch {
+        avNearAreas.innerHTML = '<span class="av-note">Nearby lookup unavailable.</span>';
+      }
+    })();
   }
 
-  function selectLocationItem(item, pinAdjusted = false) {
-    if (!state.originalTypedAddress && addressInput.value.trim()) {
-      state.originalTypedAddress = addressInput.value.trim();
+  function applyValidatedAddressToForm(useStandardized) {
+    if (!avCurrent) return;
+    const stdAddr = avLabel(avCurrent);
+    const orig = state.originalTypedAddress || avOrigText || addressInput.value.trim() || avInput.value.trim();
+    if (useStandardized && stdAddr) {
+      addressInput.value = stdAddr;
+    } else if (!addressInput.value.trim() && orig) {
+      addressInput.value = orig;
     }
-    state.selectedLocation = item;
+    state.originalTypedAddress = orig;
     state.addressVerification = {
-      original_address: state.originalTypedAddress || addressInput.value.trim(),
-      standardized_address: item.formatted_address || addressInput.value.trim(),
-      latitude: item.lat,
-      longitude: item.lon,
-      pin_adjusted: pinAdjusted,
-      location_details: item.location_details || {
-        city: item.city || "",
-        district: item.district || "",
-        state: item.state || "",
-        postcode: item.postcode || "",
-        accuracy: item.accuracy || "",
+      original_address: orig,
+      standardized_address: stdAddr || addressInput.value.trim(),
+      latitude: Number(avCurrent.lat),
+      longitude: Number(avCurrent.lon),
+      pin_adjusted: Boolean(avPinAdjusted),
+      location_details: {
+        name: avCurrent.name || "",
+        house: avHouseClean(avCurrent.fields.house),
+        road: avCurrent.fields.road || "",
+        locality: avCurrent.fields.locality || "",
+        city: avCurrent.fields.city || "",
+        state: avCurrent.fields.state || "",
+        postcode: avCurrent.fields.pin || "",
       },
     };
-    placeMarker(item.lat, item.lon, item.zoom || 15, item.formatted_address || `${item.lat}, ${item.lon}`);
-    closeMapDropdown();
-    renderSelectedLocationCard(item, pinAdjusted);
     updateVerifiedPinBanner();
-  }
-
-  function renderSelectedLocationCard(item, pinAdjusted) {
-    const orig = state.originalTypedAddress || addressInput.value.trim();
-    const badges = [
-      `<span class="badge badge-neutral">${escapeHtml(item.accuracy || "Verified Location")}</span>`,
-      pinAdjusted ? `<span class="badge badge-warn">Pin Adjusted</span>` : "",
-      item.city ? `<span class="badge badge-ok">${escapeHtml(item.city)}</span>` : "",
-      item.state ? `<span class="badge badge-ok">${escapeHtml(item.state)}</span>` : "",
-      item.postcode ? `<span class="badge badge-ok">PIN: ${escapeHtml(item.postcode)}</span>` : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-
-    selectedLocationCard.classList.remove("hidden");
-    selectedLocationCard.innerHTML = `
-      <div class="selected-loc-head">
-        <div style="display:flex;flex-wrap:wrap;gap:6px;">${badges}</div>
-        <span class="meta-text">${Number(item.lat).toFixed(5)}, ${Number(item.lon).toFixed(5)}</span>
-      </div>
-      ${orig ? `<div style="margin-bottom:4px;"><strong>Original Entered:</strong> ${escapeHtml(orig)}</div>` : ""}
-      <div><strong>Standardized Address:</strong> ${escapeHtml(item.formatted_address || "Not available")}</div>
-      <div style="font-size:11.5px;color:#64748b;margin-top:4px;">
-        Drag the map pin or click anywhere on the map to adjust the exact location.
-      </div>
-      <div class="selected-loc-actions">
-        ${
-          item.formatted_address
-            ? `<button type="button" id="applyStdAddrBtn" class="btn btn-primary btn-sm">Apply Standardized Address</button>`
-            : ""
-        }
-        <button type="button" id="keepOrigPinBtn" class="btn btn-secondary btn-sm">Keep Original + Save Coordinates</button>
-      </div>
-    `;
-
-    const applyBtn = document.getElementById("applyStdAddrBtn");
-    if (applyBtn) {
-      applyBtn.addEventListener("click", () => {
-        if (!state.originalTypedAddress && addressInput.value.trim()) {
-          state.originalTypedAddress = addressInput.value.trim();
-        }
-        addressInput.value = item.formatted_address;
-        if (state.addressVerification) {
-          state.addressVerification.original_address = state.originalTypedAddress;
-          state.addressVerification.standardized_address = item.formatted_address;
-        }
-        updateVerifiedPinBanner();
-        runCheck();
-      });
-    }
-
-    const keepBtn = document.getElementById("keepOrigPinBtn");
-    if (keepBtn) {
-      keepBtn.addEventListener("click", () => {
-        if (state.addressVerification) {
-          state.addressVerification.original_address = addressInput.value.trim();
-        }
-        updateVerifiedPinBanner();
-        runCheck();
-      });
+    switchTab("entry");
+    if (addressInput.value.trim().length >= 3) {
+      runCheck();
     }
   }
 
-  function closeMapDropdown() {
-    mapDropdown.classList.add("hidden");
-    mapSearchInput.setAttribute("aria-expanded", "false");
-    state.mapActiveIdx = -1;
-  }
-
-  function renderMapDropdown(results) {
-    state.mapResults = results || [];
-    if (state.mapResults.length === 0) {
-      mapDropdown.innerHTML = `<li class="combo-empty">No matching location found in India — try adding city or PIN.</li>`;
-      mapDropdown.classList.remove("hidden");
-      mapSearchInput.setAttribute("aria-expanded", "true");
-      return;
-    }
-
-    state.mapActiveIdx = 0;
-    const header = `<li class="combo-meta" aria-hidden="true">Top ${state.mapResults.length} OpenStreetMap Photon Matches</li>`;
-    const rows = state.mapResults
-      .map(
-        (r, idx) => `
-      <li class="combo-option ${idx === state.mapActiveIdx ? "active" : ""}" role="option" data-map-idx="${idx}">
-        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;">
-          <strong>${escapeHtml(r.formatted_address)}</strong>
-          <span class="badge badge-neutral" style="flex-shrink:0;">${escapeHtml(r.accuracy)}</span>
-        </div>
-        <div class="map-option-sub">${Number(r.lat).toFixed(4)}, ${Number(r.lon).toFixed(4)}${r.postcode ? ` · PIN ${escapeHtml(r.postcode)}` : ""}</div>
-      </li>
-    `
+  avApplyBtn.addEventListener("click", () => applyValidatedAddressToForm(true));
+  avKeepOrigBtn.addEventListener("click", () => applyValidatedAddressToForm(false));
+  avCopyBtn.addEventListener("click", () => {
+    if (!avCurrent) return;
+    navigator.clipboard.writeText(
+      JSON.stringify(
+        {
+          input: avOrigText || avCurQ,
+          corrected: avCurQ,
+          lat: avCurrent.lat,
+          lon: avCurrent.lon,
+          ...avCurrent.fields,
+        },
+        null,
+        2
       )
-      .join("");
-    mapDropdown.innerHTML = header + rows;
-    mapDropdown.classList.remove("hidden");
-    mapSearchInput.setAttribute("aria-expanded", "true");
-  }
-
-  mapDropdown.addEventListener("mousedown", (e) => {
-    const li = e.target.closest("[data-map-idx]");
-    if (!li) return;
-    e.preventDefault();
-    const idx = Number(li.getAttribute("data-map-idx"));
-    if (state.mapResults[idx]) {
-      selectLocationItem(state.mapResults[idx], false);
-    }
+    );
+    avCopyBtn.textContent = "Copied";
+    setTimeout(() => {
+      avCopyBtn.textContent = "Copy JSON";
+    }, 1200);
   });
-
-  async function searchMap(autoSelectFirst = false) {
-    const q = mapSearchInput.value.trim();
-    if (q.length < 2) {
-      closeMapDropdown();
-      mapStatus.textContent = "Type at least 2 characters to search Indian addresses.";
-      return;
-    }
-
-    const cacheKey = q.toLowerCase();
-    let data = state.mapSearchCache.get(cacheKey);
-    if (!data) {
-      mapSpinner.classList.remove("hidden");
-      mapStatus.textContent = "Searching OpenStreetMap Photon...";
-      try {
-        const res = await fetch(`/api/geocode/search?q=${encodeURIComponent(q)}`);
-        data = await res.json();
-        if (data.online) {
-          state.mapSearchCache.set(cacheKey, data);
-        }
-      } catch (err) {
-        mapSpinner.classList.add("hidden");
-        mapStatus.textContent = `Map search failed (${err.message}). Core offline validation remains available.`;
-        return;
-      } finally {
-        mapSpinner.classList.add("hidden");
-      }
-    }
-
-    if (data.corrections && data.corrections.length > 0) {
-      mapCorrectionNotice.classList.remove("hidden");
-      mapCorrectionNotice.innerHTML =
-        `<strong>Auto-corrected search:</strong> ` +
-        data.corrections
-          .map((c) => `<code>${escapeHtml(c.original)}</code> &rarr; <code>${escapeHtml(c.suggested)}</code>`)
-          .join(", ") +
-        ` &nbsp;(Query: <em>${escapeHtml(data.corrected_query)}</em>)`;
-    } else {
-      mapCorrectionNotice.classList.add("hidden");
-    }
-
-    mapStatus.textContent = data.message || "";
-    const results = data.results || [];
-    renderMapDropdown(results);
-    if (autoSelectFirst && results.length > 0) {
-      selectLocationItem(results[0], false);
-    }
-  }
 
   locateMapBtn.addEventListener("click", () => {
-    mapDrawer.classList.toggle("hidden");
-    if (!mapDrawer.classList.contains("hidden")) {
-      if (typeof L === "undefined") {
-        mapStatus.textContent = "Map library could not load (offline mode). Offline address validation still works.";
-      } else {
-        ensureMapInitialized();
-        setTimeout(() => state.map && state.map.invalidateSize(), 100);
-      }
-      const currentAddr = addressInput.value.trim();
-      if (currentAddr) {
-        if (!state.originalTypedAddress) {
-          state.originalTypedAddress = currentAddr;
-        }
-        mapSearchInput.value = currentAddr;
-        searchMap(true);
-      }
-      mapSearchInput.focus();
+    const currentAddr = addressInput.value.trim();
+    if (currentAddr) {
+      state.originalTypedAddress = currentAddr;
+      avOrigText = "";
+      avOrigAn = null;
+      avInput.value = currentAddr;
     }
+    switchTab("address");
+    if (currentAddr) {
+      avProcess(currentAddr, { deep: true, auto: true });
+    }
+    avInput.focus();
   });
 
-  closeMapBtn.addEventListener("click", () => {
-    closeMapDropdown();
-    mapDrawer.classList.add("hidden");
-  });
+  avBackBtn.addEventListener("click", () => switchTab("entry"));
 
-  mapSearchBtn.addEventListener("click", () => searchMap(false));
-
-  mapSearchInput.addEventListener("input", () => {
-    clearTimeout(state.mapDebounceTimer);
-    const val = mapSearchInput.value.trim();
-    if (val.length < 2) {
-      closeMapDropdown();
+  avInput.addEventListener("input", () => {
+    clearTimeout(avTimer);
+    avOrigText = "";
+    avOrigAn = null;
+    const v = avInput.value.trim();
+    avCurQ = v;
+    avCurAn = avAnalyze(v);
+    avRenderCorr();
+    if (v.length < 3) {
+      avSugs.innerHTML = '<div class="av-note">Start typing above.</div>';
+      avDym.innerHTML = "";
+      avCnt.textContent = "";
       return;
     }
-    state.mapDebounceTimer = setTimeout(() => searchMap(false), 350);
+    avTimer = setTimeout(() => avProcess(v), 450);
   });
 
-  mapSearchInput.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") {
-      if (!mapDropdown.classList.contains("hidden") && state.mapResults.length > 0) {
-        e.preventDefault();
-        state.mapActiveIdx = (state.mapActiveIdx + 1) % state.mapResults.length;
-        renderMapDropdown(state.mapResults);
-      }
-    } else if (e.key === "ArrowUp") {
-      if (!mapDropdown.classList.contains("hidden") && state.mapResults.length > 0) {
-        e.preventDefault();
-        state.mapActiveIdx = (state.mapActiveIdx - 1 + state.mapResults.length) % state.mapResults.length;
-        renderMapDropdown(state.mapResults);
-      }
-    } else if (e.key === "Enter") {
+  const avSubmitSearch = () => {
+    const v = avInput.value.trim();
+    if (v) {
+      clearTimeout(avTimer);
+      avProcess(v, { deep: true, auto: true });
+    }
+  };
+  avSearchBtn.addEventListener("click", avSubmitSearch);
+  avInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
       e.preventDefault();
-      if (!mapDropdown.classList.contains("hidden") && state.mapActiveIdx >= 0 && state.mapResults[state.mapActiveIdx]) {
-        selectLocationItem(state.mapResults[state.mapActiveIdx], false);
-      } else {
-        searchMap(false);
-      }
-    } else if (e.key === "Escape") {
-      closeMapDropdown();
+      avSubmitSearch();
     }
   });
-
-  mapSearchInput.addEventListener("blur", () => {
-    setTimeout(closeMapDropdown, 150);
+  avIndia.addEventListener("change", () => {
+    const v = avInput.value.trim();
+    if (v.length >= 3) avProcess(v, { deep: true });
+  });
+  avKeepAll.addEventListener("change", () => {
+    avRenderCorr();
+    const v = avInput.value.trim();
+    if (v.length >= 3) avProcess(v, { deep: true });
   });
 
   // Navigation Tabs & View All Data Explorer
   function switchTab(tab) {
+    const tabs = [
+      { key: "entry", btn: tabEntryBtn, view: entryView },
+      { key: "address", btn: tabAddrBtn, view: addressValidatorView },
+      { key: "data", btn: tabDataBtn, view: dataView },
+    ];
+    tabs.forEach(({ key, btn, view }) => {
+      const active = key === tab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      view.classList.toggle("hidden", !active);
+    });
     if (tab === "data") {
-      tabEntryBtn.classList.remove("active");
-      tabEntryBtn.setAttribute("aria-selected", "false");
-      tabDataBtn.classList.add("active");
-      tabDataBtn.setAttribute("aria-selected", "true");
-      entryView.classList.add("hidden");
-      dataView.classList.remove("hidden");
       loadRecordsTable(state.dataPage);
-    } else {
-      tabDataBtn.classList.remove("active");
-      tabDataBtn.setAttribute("aria-selected", "false");
-      tabEntryBtn.classList.add("active");
-      tabEntryBtn.setAttribute("aria-selected", "true");
-      dataView.classList.add("hidden");
-      entryView.classList.remove("hidden");
+    } else if (tab === "address") {
+      ensureAvMapInitialized();
+      if (avMap) {
+        setTimeout(() => avMap.invalidateSize(), 60);
+      }
     }
   }
 
   tabEntryBtn.addEventListener("click", () => switchTab("entry"));
+  tabAddrBtn.addEventListener("click", () => switchTab("address"));
   tabDataBtn.addEventListener("click", () => switchTab("data"));
 
   async function loadRecordsTable(page = 1) {
