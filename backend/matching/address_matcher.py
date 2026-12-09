@@ -90,13 +90,17 @@ class AddressMatch:
     sheet_name: str
     row_number: int
     similarity_score: float
-    classification: str  # "strong" | "possible"
+    classification: str  # "strong" | "possible" | "weak"
     same_sales_person: bool
     existing_sales_person: str
     submitted_sales_person: str
     matching_components: list[str]
     method_scores: dict[str, float | str]
     record: dict[str, str]
+    mobile_matched: bool = False
+    matched_mobile: str = ""
+    duplicacy_priority: int = 3
+    priority_label: str = ""
 
 
 def _read_alnum_ident(tokens: list[str], idx: int, consumed: set[int], pins: set[str]) -> tuple[str | None, list[int]]:

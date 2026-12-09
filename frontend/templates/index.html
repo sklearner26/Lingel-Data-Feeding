@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Quotation Data Feeding</title>
-  <link rel="stylesheet" href="/static/style.css?v=14" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -66,7 +66,7 @@
       </div>
     </section>
 
-    <!-- Left Column: Data Entry Form -->
+    <!-- Top Card: Data Entry Form -->
     <section class="card form-card">
       <div class="card-header">
         <div>
@@ -231,7 +231,7 @@
       </form>
     </section>
 
-    <!-- Right Column: Validation, Duplicate Detection & Submission Results -->
+    <!-- Bottom Full-Width Card: Validation, Duplicate Detection & Submission Results -->
     <section class="card results-card">
       <div class="card-header">
         <div>
@@ -354,6 +354,7 @@
           <p class="card-subtitle">Search and browse all records fetched from Google Sheets and uploaded Excel</p>
         </div>
         <div class="data-header-actions">
+          <button type="button" id="clearDataFiltersBtn" class="btn btn-ghost btn-sm">Clear Filters</button>
           <button type="button" id="refreshDataViewBtn" class="btn btn-secondary btn-sm">Refresh Table</button>
         </div>
       </div>
@@ -403,6 +404,31 @@
               <th>Dealer</th>
               <th>Remarks</th>
               <th>Date</th>
+            </tr>
+            <tr class="col-filter-row">
+              <th><input type="text" class="col-filter-input col-filter-xs" data-col-filter="row_number" placeholder="Row #..." aria-label="Filter by Row number" /></th>
+              <th>
+                <select class="col-filter-select" id="colSourceFilter" data-col-filter="source" aria-label="Filter by Source">
+                  <option value="all">All</option>
+                  <option value="google_sheet">Google Sheet</option>
+                  <option value="excel">Excel</option>
+                </select>
+              </th>
+              <th>
+                <select class="col-filter-select" id="colSheetFilter" data-col-filter="sheet" aria-label="Filter by Sheet">
+                  <option value="">All Sheets</option>
+                </select>
+              </th>
+              <th><input type="text" class="col-filter-input col-filter-xs" data-col-filter="salutation" placeholder="Title..." aria-label="Filter by Salutation" /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="customer" placeholder="Customer..." aria-label="Filter by Customer" /></th>
+              <th><input type="text" class="col-filter-input col-filter-lg" data-col-filter="address" placeholder="Address..." aria-label="Filter by Address" /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="mobile" placeholder="Mobile..." aria-label="Filter by Mobile" /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="email" placeholder="E-mail..." aria-label="Filter by E-mail" /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="sales_person" placeholder="Sales Person..." aria-label="Filter by Sales Person" /></th>
+              <th><input type="text" class="col-filter-input col-filter-sm" data-col-filter="offer_no" placeholder="Offer #..." aria-label="Filter by Offer No." /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="dealer" placeholder="Dealer..." aria-label="Filter by Dealer" /></th>
+              <th><input type="text" class="col-filter-input" data-col-filter="remarks" placeholder="Remarks..." aria-label="Filter by Remarks" /></th>
+              <th><input type="text" class="col-filter-input col-filter-sm" data-col-filter="date" placeholder="DD-MM-YYYY..." aria-label="Filter by Date" /></th>
             </tr>
           </thead>
           <tbody id="dataTableBody"></tbody>
@@ -480,6 +506,6 @@
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     crossorigin=""
   ></script>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>

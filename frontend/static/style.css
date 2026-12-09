@@ -219,17 +219,71 @@ body {
   min-width: 1100px;
 }
 
-.data-grid-table thead th {
+.data-grid-table thead tr:first-child th {
   position: sticky;
   top: 0;
+  height: 36px;
+  line-height: 16px;
   background: #f8fafc;
   color: #334155;
   font-weight: 700;
   text-align: left;
   padding: 10px 10px;
-  border-bottom: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border);
   white-space: nowrap;
+  z-index: 3;
+}
+
+.data-grid-table thead tr.col-filter-row th {
+  position: sticky;
+  top: 36px;
+  background: #f1f5f9;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-strong);
   z-index: 2;
+}
+
+.col-filter-input,
+.col-filter-select {
+  width: 100%;
+  min-width: 82px;
+  padding: 4px 7px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text);
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  outline: none;
+}
+
+.col-filter-xs {
+  min-width: 62px;
+}
+
+.col-filter-sm {
+  min-width: 92px;
+}
+
+.col-filter-lg {
+  min-width: 150px;
+}
+
+.col-filter-input:focus,
+.col-filter-select:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+
+.col-filter-active {
+  border-color: var(--primary);
+  background: #eff6ff;
+}
+
+.data-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .data-grid-table tbody td {
@@ -287,11 +341,11 @@ body {
   }
 }
 
-/* Main Workspace */
+/* Main Workspace: Stacked Full-Width Entry + Excel Results Table */
 .main-grid {
   display: grid;
-  grid-template-columns: minmax(420px, 1.1fr) minmax(380px, 0.9fr);
-  gap: 24px;
+  grid-template-columns: 1fr;
+  gap: 20px;
   padding-top: 24px;
   padding-bottom: 44px;
   align-items: start;
@@ -310,8 +364,7 @@ body {
 }
 
 .results-card {
-  position: sticky;
-  top: 20px;
+  position: static;
 }
 
 .card-header {
@@ -875,11 +928,122 @@ input:disabled {
   vertical-align: top;
 }
 
-.record-table th {
-  width: 132px;
+.dup-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  font-size: 12px;
   color: var(--muted);
+}
+
+.dup-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dup-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.dup-swatch-red {
+  background: #fee2e2;
+  border: 1px solid #dc2626;
+}
+
+.dup-swatch-mobile {
+  background: #fef3c7;
+  border: 1px solid #d97706;
+}
+
+.dup-table-scroll {
+  max-height: 60vh;
+}
+
+.dup-excel-table {
+  min-width: 1320px;
+}
+
+.dup-excel-table thead tr:first-child th {
+  top: 0;
+  border-right: 1px solid var(--border);
+  background: #f1f5f9;
+}
+
+.dup-excel-table tbody td {
+  border-right: 1px solid #e2e8f0;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 12.5px;
+  padding: 7px 9px;
+}
+
+.dup-excel-table tbody tr.dup-row-red,
+.dup-excel-table tbody tr.dup-row-red:hover {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.dup-excel-table tbody tr.dup-row-red td {
+  color: #991b1b;
   font-weight: 600;
-  background: #fafbfd;
+  border-bottom-color: #fca5a5;
+  border-right-color: #fecaca;
+}
+
+.dup-excel-table tbody tr.dup-row-red td:first-child {
+  box-shadow: inset 4px 0 0 #dc2626;
+}
+
+.dup-excel-table tbody tr.dup-row-mobile,
+.dup-excel-table tbody tr.dup-row-mobile:hover {
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.dup-excel-table tbody tr.dup-row-mobile td {
+  color: #78350f;
+  border-bottom-color: #fde68a;
+  border-right-color: #fef3c7;
+}
+
+.dup-excel-table tbody tr.dup-row-mobile td:first-child {
+  box-shadow: inset 4px 0 0 #d97706;
+}
+
+.dup-sim-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dup-sim-red {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.dup-sim-warn {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+
+.dup-sim-neutral {
+  background: #f1f5f9;
+  color: #475569;
+  border: 1px solid #cbd5e1;
+}
+
+.cell-blank {
+  opacity: 0.55;
+  font-style: italic;
 }
 
 .manual-review-box {

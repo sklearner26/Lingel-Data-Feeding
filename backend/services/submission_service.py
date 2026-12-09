@@ -50,6 +50,8 @@ def _serialize_duplicate_result(res: DuplicateCheckResult) -> dict[str, Any]:
         "blocked": res.blocked,
         "requires_manual_review": res.requires_manual_review,
         "summary": res.summary,
+        "prioritized_matches": res.prioritized_matches,
+        "high_priority_matches": [asdict(m) for m in res.high_priority_matches],
         "mobile_matches": [asdict(m) for m in res.mobile_matches],
         "address_matches": [asdict(m) for m in res.address_matches],
         "weak_matches": [asdict(m) for m in res.weak_matches],
@@ -485,13 +487,22 @@ class SubmissionService:
         search: str = "",
         source: str = "all",
         sheet: str = "",
+        row_number: str = "",
+        salutation: str = "",
+        customer: str = "",
+        address: str = "",
+        mobile: str = "",
+        email: str = "",
         sales_person: str = "",
+        offer_no: str = "",
         dealer: str = "",
+        remarks: str = "",
+        date: str = "",
         order: str = "newest",
         page: int = 1,
         page_size: int = 50,
     ) -> dict[str, Any]:
-        """Return paginated, searchable, filterable view of all cached/loaded records."""
+        """Return paginated, searchable, per-column filterable view of all cached/loaded records."""
         excel_records = (
             self.manager.get_workbook_data(use_cache=True).records
             if self.manager.is_available()
@@ -503,9 +514,26 @@ class SubmissionService:
 
         src_filter = source.strip().lower()
         sheet_filter = sheet.strip().lower()
-        sp_filter = sales_person.strip().lower()
-        dl_filter = dealer.strip().lower()
+        row_filter = row_number.strip().lower()
+        mob_filter = " ".join(mobile.strip().lower().split())
+        mob_digits = re.sub(r"\D", "", mobile) if mobile.strip() else ""
         q = " ".join(search.strip().lower().split())
+
+        text_column_filters: list[tuple[str, str]] = [
+            (col_key, " ".join(val.strip().lower().split()))
+            for col_key, val in (
+                ("Salutation", salutation),
+                ("Customer", customer),
+                ("Address", address),
+                ("E-mail", email),
+                ("Sales Person", sales_person),
+                ("Offer No.", offer_no),
+                ("Dealer", dealer),
+                ("Remarks", remarks),
+                ("Date", date),
+            )
+            if val and val.strip()
+        ]
 
         distinct_sheets: set[str] = set()
         filtered: list[dict[str, Any]] = []
@@ -521,12 +549,27 @@ class SubmissionService:
                 continue
             if sheet_filter and raw_sheet.lower() != sheet_filter:
                 continue
+            if row_filter and row_filter not in str(rec["_row_number"]).lower():
+                continue
 
             disp = rec["_display"]
-            if sp_filter and disp["Sales Person"].lower() != sp_filter:
+            if text_column_filters and any(
+                needle not in disp[col_key].lower() for col_key, needle in text_column_filters
+            ):
                 continue
-            if dl_filter and disp["Dealer"].lower() != dl_filter:
-                continue
+
+            if mob_filter:
+                raw_mob_disp = disp["Mob. No."].lower()
+                disp_digits = re.sub(r"\D", "", raw_mob_disp)
+                cand_match = mob_digits and any(
+                    mob_digits in c for c in (rec.get("_mobile_candidates") or ())
+                )
+                if (
+                    mob_filter not in raw_mob_disp
+                    and not (mob_digits and mob_digits in disp_digits)
+                    and not cand_match
+                ):
+                    continue
 
             if q:
                 haystack = " ".join([

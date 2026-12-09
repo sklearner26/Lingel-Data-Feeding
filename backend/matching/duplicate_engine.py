@@ -1,4 +1,4 @@
-"""Address-only similarity and duplicate detection engine with multi-bucket in-memory indexing."""
+"""Combined Mobile + Address duplicate detection engine with multi-bucket in-memory indexing."""
 
 from __future__ import annotations
 
@@ -25,17 +25,18 @@ from backend.matching.address_matcher import (
     extract_address_components,
     find_address_matches,
 )
-from backend.matching.mobile_matcher import MobileMatch
-from backend.matching.normalizer import normalize_address
+from backend.matching.mobile_matcher import MobileMatch, find_mobile_matches, prioritize_mobile_matches
+from backend.matching.normalizer import normalize_address, normalize_mobile_candidates, normalize_single_mobile
 
 logger = logging.getLogger("smart_quotation.duplicate")
 
 
 class RecordIndex:
-    """In-memory multi-bucket normalized index for fast ~18.5k–24k-row address retrieval."""
+    """In-memory multi-bucket normalized index for fast ~18.5k–24k-row mobile + address retrieval."""
 
     def __init__(self, records: list[dict]) -> None:
         self.records = records
+        self.mobile_index: dict[str, list[dict]] = defaultdict(list)
         self.house_index: dict[str, list[dict]] = defaultdict(list)
         self.digit_index: dict[str, list[dict]] = defaultdict(list)
         self.sector_index: dict[str, list[dict]] = defaultdict(list)
@@ -48,6 +49,12 @@ class RecordIndex:
         self.token_index: dict[str, list[dict]] = defaultdict(list)
 
         for rec in records:
+            mobs = rec.get("_mobile_candidates")
+            if mobs is None:
+                mobs = normalize_mobile_candidates(rec.get("Mob. No."))
+            for mob in mobs:
+                self.mobile_index[mob].append(rec)
+
             norm_addr = rec.get("_norm_address") or normalize_address(rec.get("Address"))
             if not norm_addr:
                 continue
@@ -96,7 +103,6 @@ class RecordIndex:
                     seen_ids.add(rid)
                     out.append(rec)
 
-        # Always collect from all applicable specific component buckets (never rely on just 1 bucket)
         for h in comp_new.property_numbers:
             _add_bucket(self.house_index.get(h))
             for dig in re.findall(r"\d+", h):
@@ -115,7 +121,6 @@ class RecordIndex:
         for loc in comp_new.locality_tokens:
             _add_bucket(self.locality_index.get(loc))
 
-        # Meaningful raw non-generic tokens (helps catch misparsed/unusual address forms)
         raw_tokens = [
             t for t in norm_new.split()
             if len(t) >= 4 and t not in STATE_TOKENS and t not in GENERIC_ADDRESS_TOKENS and t not in CITY_AND_STATE_TOKENS
@@ -123,7 +128,6 @@ class RecordIndex:
         for tok in raw_tokens:
             _add_bucket(self.token_index.get(tok))
 
-        # Fuzzy locality & joined-word candidate lookup
         if self._locality_keys:
             probe_tokens = set(comp_new.locality_tokens) | set(raw_tokens)
             toks = [t for t in norm_new.split() if len(t) > 1]
@@ -139,7 +143,6 @@ class RecordIndex:
                 ):
                     _add_bucket(self.locality_index.get(match_key))
 
-        # Include city bucket for broad/city-only searches or when narrow buckets produced sparse hits
         if not comp_new.has_specific_components or len(out) < 25:
             for c in comp_new.cities:
                 _add_bucket(self.city_index.get(c))
@@ -165,15 +168,96 @@ class SuspiciousMatch:
 
 @dataclass
 class DuplicateCheckResult:
-    status: str  # "clear" | "address_duplicate" | "possible_duplicate"
+    status: str  # "clear" | "high_priority_duplicate" | "mobile_duplicate" | "address_duplicate" | "possible_duplicate"
     blocked: bool
     requires_manual_review: bool
     summary: str
+    high_priority_matches: list[AddressMatch] = field(default_factory=list)
     mobile_matches: list[MobileMatch] = field(default_factory=list)
     address_matches: list[AddressMatch] = field(default_factory=list)
     weak_matches: list[AddressMatch] = field(default_factory=list)
     suspicious_matches: list[SuspiciousMatch] = field(default_factory=list)
+    prioritized_matches: list[dict[str, Any]] = field(default_factory=list)
     diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+def _build_prioritized_matches(
+    high_priority_matches: list[AddressMatch],
+    mobile_matches: list[MobileMatch],
+    address_only_matches: list[AddressMatch],
+) -> list[dict[str, Any]]:
+    """Build single ordered match list: (1) Both Mobile+Address, (2) Mobile Exact, (3) Address Similarity."""
+    ordered: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int]] = set()
+
+    for m in high_priority_matches:
+        key = (m.sheet_name, m.row_number)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered.append(
+            {
+                "sheet_name": m.sheet_name,
+                "row_number": m.row_number,
+                "match_source": "both",
+                "duplicacy_priority": 1,
+                "priority_label": m.priority_label,
+                "mobile_matched": True,
+                "matched_mobile": m.matched_mobile,
+                "address_matched": True,
+                "similarity_score": m.similarity_score,
+                "classification": m.classification,
+                "matching_components": list(m.matching_components),
+                "record": m.record,
+            }
+        )
+
+    for m in mobile_matches:
+        key = (m.sheet_name, m.row_number)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered.append(
+            {
+                "sheet_name": m.sheet_name,
+                "row_number": m.row_number,
+                "match_source": "mobile",
+                "duplicacy_priority": 2,
+                "priority_label": m.priority_label,
+                "mobile_matched": True,
+                "matched_mobile": m.matched_mobile,
+                "address_matched": False,
+                "similarity_score": 0.0,
+                "classification": "no_match",
+                "matching_components": [],
+                "record": m.record,
+            }
+        )
+
+    tier_priority = {"strong": 3, "possible": 4, "weak": 5}
+    for m in address_only_matches:
+        key = (m.sheet_name, m.row_number)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ordered.append(
+            {
+                "sheet_name": m.sheet_name,
+                "row_number": m.row_number,
+                "match_source": "address",
+                "duplicacy_priority": tier_priority.get(m.classification, 5),
+                "priority_label": m.priority_label,
+                "mobile_matched": False,
+                "matched_mobile": "",
+                "address_matched": True,
+                "similarity_score": m.similarity_score,
+                "classification": m.classification,
+                "matching_components": list(m.matching_components),
+                "record": m.record,
+            }
+        )
+
+    return ordered
 
 
 def run_duplicate_detection(
@@ -189,73 +273,190 @@ def run_duplicate_detection(
     weak_threshold: float = ADDRESS_WEAK_THRESHOLD,
     record_index: RecordIndex | None = None,
 ) -> DuplicateCheckResult:
-    """Execute address-only similarity matching across existing quotation records.
+    """Run BOTH mobile number matching and address similarity matching.
 
-    Only the Address field is used for matching, scoring, and ranking.
-    All other quotation fields (Customer, Mob. No., E-mail, Sales Person, Dealer,
-    Offer No., Remarks, Date) are returned strictly as display record details.
+    Records matching BOTH normalized mobile number AND address receive the highest
+    duplicacy priority (priority=1, ranked at the very top). Non-address/non-mobile
+    fields (Customer, E-mail, Sales Person, etc.) are returned strictly as details.
     """
-    del customer, mobile, email, sales_person  # Strictly address-only matching.
+    del customer, email, sales_person
     t0 = time.monotonic()
     records_list = records if isinstance(records, list) else list(records)
 
+    # 1. Exact normalized 10-digit mobile matching (always run, never skip address matching)
+    mobile_matches = find_mobile_matches(
+        mobile,
+        records_list,
+        mobile_index=record_index.mobile_index if record_index is not None else None,
+    )
+    mobile_by_key: dict[tuple[str, int], str] = {
+        (m.sheet_name, m.row_number): m.matched_mobile for m in mobile_matches
+    }
+
+    # 2. Address similarity matching (always include mobile-matched rows in candidate pool)
     norm_new = normalize_address(address)
-    if not norm_new:
-        return DuplicateCheckResult(
-            status="clear",
-            blocked=False,
-            requires_manual_review=False,
-            summary="No address provided for similarity check.",
-            diagnostics={
-                "normalized_address": "",
-                "candidates_retrieved": 0,
-                "fallback_used": False,
-                "records_compared": 0,
-                "top_scores": [],
-            },
+    all_matches: list[AddressMatch] = []
+    diag: dict[str, Any] = {
+        "normalized_address": norm_new,
+        "candidates_retrieved": 0,
+        "fallback_used": False,
+        "records_compared": 0,
+        "top_scores": [],
+        "mobile_match_count": len(mobile_matches),
+    }
+
+    if norm_new:
+        comp_new = extract_address_components(norm_new)
+        if record_index is not None:
+            addr_cands = record_index.address_candidates(norm_new, comp_new)
+            target_mob = normalize_single_mobile(mobile)
+            mob_recs = record_index.mobile_index.get(target_mob, []) if len(target_mob) == 10 else []
+            # Only augment non-empty address buckets with mobile records; an empty addr_cands
+            # must remain empty so find_address_matches triggers full candidate_fallback.
+            if addr_cands and mob_recs:
+                seen_ids = {id(r) for r in addr_cands}
+                candidate_records = list(addr_cands) + [r for r in mob_recs if id(r) not in seen_ids]
+            else:
+                candidate_records = addr_cands
+        else:
+            candidate_records = None
+
+        all_matches = find_address_matches(
+            address,
+            records=records_list,
+            strong_threshold=strong_threshold,
+            possible_threshold=possible_threshold,
+            weak_threshold=weak_threshold,
+            candidate_records=candidate_records,
+            include_weak=True,
+            candidate_fallback=True,
+            diagnostics_out=diag,
         )
 
-    comp_new = extract_address_components(norm_new)
-    candidate_records = (
-        record_index.address_candidates(norm_new, comp_new)
-        if record_index is not None
-        else None
+    # 3. Assign duplicacy priority:
+    #    1 = BOTH Mobile Exact + Address Similarity (top most)
+    #    2 = Mobile Exact Match (before address-only matches)
+    #    3/4/5 = Strong / Possible / Weak Address Similarity (after all mobile matches)
+    addr_by_key: dict[tuple[str, int], tuple[float, str]] = {}
+    for m in all_matches:
+        key = (m.sheet_name, m.row_number)
+        addr_by_key[key] = (m.similarity_score, m.classification)
+        if key in mobile_by_key:
+            m.mobile_matched = True
+            m.matched_mobile = mobile_by_key[key]
+            m.duplicacy_priority = 1
+            m.priority_label = "Top Priority: Mobile Exact + Address Match"
+        elif m.classification == "strong":
+            m.duplicacy_priority = 3
+            m.priority_label = "Strong Address Match"
+        elif m.classification == "possible":
+            m.duplicacy_priority = 4
+            m.priority_label = "Possible Address Match"
+        else:
+            m.duplicacy_priority = 5
+            m.priority_label = "Weak Locality / City Match"
+
+    prioritize_mobile_matches(mobile_matches, addr_by_key)
+
+    # Rank strictly by duplicacy priority first (Both on top), then address tier & similarity score
+    tier_order = {"strong": 0, "possible": 1, "weak": 2}
+    all_matches.sort(
+        key=lambda m: (
+            m.duplicacy_priority,
+            tier_order.get(m.classification, 3),
+            -m.similarity_score,
+            m.row_number,
+        )
     )
 
-    diag: dict[str, Any] = {}
-    all_matches = find_address_matches(
-        address,
-        records=records_list,
-        strong_threshold=strong_threshold,
-        possible_threshold=possible_threshold,
-        weak_threshold=weak_threshold,
-        candidate_records=candidate_records,
-        include_weak=True,
-        candidate_fallback=True,
-        diagnostics_out=diag,
+    high_priority_matches = [m for m in all_matches if m.mobile_matched]
+    strong_only_matches = [m for m in all_matches if m.classification == "strong" and not m.mobile_matched]
+    possible_only_matches = [m for m in all_matches if m.classification == "possible" and not m.mobile_matched]
+    weak_only_matches = [m for m in all_matches if m.classification == "weak" and not m.mobile_matched]
+    capped_weak = weak_only_matches[:15]
+    prioritized_matches = _build_prioritized_matches(
+        high_priority_matches,
+        mobile_matches,
+        strong_only_matches + possible_only_matches + capped_weak,
     )
-
-    strong_matches = [m for m in all_matches if m.classification == "strong"]
-    possible_matches = [m for m in all_matches if m.classification == "possible"]
-    weak_matches = [m for m in all_matches if m.classification == "weak"]
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     diag["elapsed_ms"] = elapsed_ms
-    diag["strong_count"] = len(strong_matches)
-    diag["possible_count"] = len(possible_matches)
-    diag["weak_count"] = len(weak_matches)
+    diag["high_priority_count"] = len(high_priority_matches)
+    diag["mobile_match_count"] = len(mobile_matches)
+    diag["strong_count"] = len(strong_only_matches)
+    diag["possible_count"] = len(possible_only_matches)
+    diag["weak_count"] = len(weak_only_matches)
 
-    if strong_matches:
-        top = strong_matches[0]
+    if high_priority_matches:
+        top = high_priority_matches[0]
+        logger.info(
+            "duplicate_check status=high_priority_duplicate norm=%r mob_and_addr=%d mob=%d strong=%d possible=%d top=%.1f ms=%d",
+            norm_new,
+            len(high_priority_matches),
+            len(mobile_matches),
+            len(strong_only_matches),
+            len(possible_only_matches),
+            top.similarity_score,
+            elapsed_ms,
+        )
+        return DuplicateCheckResult(
+            status="high_priority_duplicate",
+            blocked=True,
+            requires_manual_review=False,
+            summary=(
+                f"Top Priority Duplicate: {len(high_priority_matches)} record(s) matched BOTH mobile number "
+                f"and address (top address similarity {top.similarity_score}%). Insertion is blocked."
+            ),
+            high_priority_matches=high_priority_matches,
+            mobile_matches=mobile_matches,
+            address_matches=high_priority_matches + strong_only_matches + possible_only_matches,
+            weak_matches=capped_weak,
+            prioritized_matches=prioritized_matches,
+            diagnostics=diag,
+        )
+
+    if mobile_matches:
+        logger.info(
+            "duplicate_check status=mobile_duplicate norm=%r mob=%d strong=%d possible=%d ms=%d",
+            norm_new,
+            len(mobile_matches),
+            len(strong_only_matches),
+            len(possible_only_matches),
+            elapsed_ms,
+        )
+        extra_addr_count = len(strong_only_matches) + len(possible_only_matches) + len(capped_weak)
+        return DuplicateCheckResult(
+            status="mobile_duplicate",
+            blocked=True,
+            requires_manual_review=False,
+            summary=(
+                f"Duplicate detected: Mobile number exact matches {len(mobile_matches)} existing record(s)"
+                + (
+                    f" (plus {extra_addr_count} address similarity match(es) listed below)"
+                    if extra_addr_count
+                    else ""
+                )
+                + ". Insertion is blocked."
+            ),
+            mobile_matches=mobile_matches,
+            address_matches=strong_only_matches + possible_only_matches,
+            weak_matches=capped_weak,
+            prioritized_matches=prioritized_matches,
+            diagnostics=diag,
+        )
+
+    if strong_only_matches:
+        top = strong_only_matches[0]
         logger.info(
             "duplicate_check status=address_duplicate norm=%r candidates=%s fallback=%s compared=%s strong=%d possible=%d weak=%d top=%.1f ms=%d",
             diag.get("normalized_address", norm_new),
             diag.get("candidates_retrieved"),
             diag.get("fallback_used"),
             diag.get("records_compared"),
-            len(strong_matches),
-            len(possible_matches),
-            len(weak_matches),
+            len(strong_only_matches),
+            len(possible_only_matches),
+            len(weak_only_matches),
             top.similarity_score,
             elapsed_ms,
         )
@@ -264,16 +465,17 @@ def run_duplicate_detection(
             blocked=True,
             requires_manual_review=False,
             summary=(
-                f"Strong address match detected ({len(strong_matches)} matching record(s), "
+                f"Strong address match detected ({len(strong_only_matches)} matching record(s), "
                 f"top similarity {top.similarity_score}%). Insertion is blocked."
             ),
-            address_matches=strong_matches + possible_matches,
-            weak_matches=weak_matches[:15],
+            address_matches=strong_only_matches + possible_only_matches,
+            weak_matches=capped_weak,
+            prioritized_matches=prioritized_matches,
             diagnostics=diag,
         )
 
-    if possible_matches:
-        top = possible_matches[0]
+    if possible_only_matches:
+        top = possible_only_matches[0]
         suspicious = [
             SuspiciousMatch(
                 sheet_name=m.sheet_name,
@@ -282,7 +484,7 @@ def run_duplicate_detection(
                 confidence=m.similarity_score,
                 record=m.record,
             )
-            for m in possible_matches[:25]
+            for m in possible_only_matches[:25]
         ]
         logger.info(
             "duplicate_check status=possible_duplicate norm=%r candidates=%s fallback=%s compared=%s possible=%d weak=%d top=%.1f ms=%d",
@@ -290,8 +492,8 @@ def run_duplicate_detection(
             diag.get("candidates_retrieved"),
             diag.get("fallback_used"),
             diag.get("records_compared"),
-            len(possible_matches),
-            len(weak_matches),
+            len(possible_only_matches),
+            len(weak_only_matches),
             top.similarity_score,
             elapsed_ms,
         )
@@ -300,12 +502,13 @@ def run_duplicate_detection(
             blocked=False,
             requires_manual_review=True,
             summary=(
-                f"Possible address match found ({len(possible_matches)} record(s), "
+                f"Possible address match found ({len(possible_only_matches)} record(s), "
                 f"top similarity {top.similarity_score}%). Please verify before inserting."
             ),
-            address_matches=possible_matches,
-            weak_matches=weak_matches[:15],
+            address_matches=possible_only_matches,
+            weak_matches=capped_weak,
             suspicious_matches=suspicious,
+            prioritized_matches=prioritized_matches,
             diagnostics=diag,
         )
 
@@ -315,7 +518,7 @@ def run_duplicate_detection(
         diag.get("candidates_retrieved"),
         diag.get("fallback_used"),
         diag.get("records_compared"),
-        len(weak_matches),
+        len(weak_only_matches),
         elapsed_ms,
     )
     return DuplicateCheckResult(
@@ -323,10 +526,11 @@ def run_duplicate_detection(
         blocked=False,
         requires_manual_review=False,
         summary=(
-            f"No strong or possible duplicate address found ({len(weak_matches)} broad/weak locality match(es))."
-            if weak_matches
-            else "No similar address found."
+            f"No duplicate mobile or strong/possible address match found ({len(weak_only_matches)} weak locality match(es))."
+            if weak_only_matches
+            else "No duplicate mobile or similar address found."
         ),
-        weak_matches=weak_matches[:15],
+        weak_matches=capped_weak,
+        prioritized_matches=prioritized_matches,
         diagnostics=diag,
     )

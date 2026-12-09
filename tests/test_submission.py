@@ -78,8 +78,8 @@ def test_workbook_unavailable_and_upload_workflow(tmp_path: Path):
 def test_submission_flows_and_restart_persistence(tmp_path: Path):
     client, manager = _make_client(tmp_path, with_workbook=True)
 
-    # 1. Matching mobile with a DIFFERENT address is NOT flagged (address-only matching)
-    diff_addr = client.post("/api/check", json={
+    # 1. Matching mobile with a different address blocks as mobile_duplicate
+    dup_mob = client.post("/api/submit", json={
         "salutation": "Mr.",
         "customer": "Other Person",
         "address": "House 99, Sector 12, Noida",
@@ -87,7 +87,8 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "sales_person": "Bir Singh",
         "date": "28-11-2026",
     }).json()
-    assert diff_addr["status"] == "clear"
+    assert dup_mob["ok"] is False
+    assert dup_mob["status"] == "mobile_duplicate"
 
     # 2. Matching address under same OR different salesperson is blocked as address_duplicate
     dup_addr = client.post("/api/submit", json={
@@ -169,4 +170,4 @@ def test_simultaneous_duplicate_submission_blocked_by_lock(tmp_path: Path):
         r1, r2 = list(pool.map(lambda _: _send(), range(2)))
 
     statuses = sorted([r1["status"], r2["status"]])
-    assert statuses == ["address_duplicate", "inserted"]
+    assert statuses == ["high_priority_duplicate", "inserted"]

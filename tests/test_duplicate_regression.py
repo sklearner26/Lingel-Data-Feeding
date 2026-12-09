@@ -46,40 +46,96 @@ def _rec(
     return rec
 
 
-def test_1_address_only_ignores_non_address_fields_and_returns_details():
+def test_1_mobile_and_address_combined_highest_duplicacy_priority():
     records = [
-        _rec(10, "Historical Buyer", "House No. 151, Sector 4, MDC, Panchkula", "Bir Singh", mobile="+91 98101-69596", email="hist@example.com"),
+        _rec(10, "Mobile Only Row", "Plot 99, Sector 62, Noida", "Bir Singh", mobile="+91 98101-69596"),
+        _rec(11, "Address Strong Row", "House No. 151, Sector 4, MDC, Panchkula", "Sukhdev", mobile="9999000111"),
+        _rec(12, "Mobile + Address Row", "H.No 151, Sec 4, MDC, Panchkula", "Rajat Jain", mobile="9810169596"),
+        _rec(13, "Address Weak Row", "House No. 152, Sector 4, MDC, Panchkula", "Sukhdev", mobile="8888000222"),
+        _rec(14, "Address Possible Row", "Sector 4, MDC, Panchkula", "Bir Singh", mobile="7777000333"),
     ]
     idx = RecordIndex(records)
-    # Matching mobile, email, customer, and salesperson MUST NOT trigger duplicate when address differs
-    res_diff_addr = run_duplicate_detection(
-        customer="Historical Buyer",
-        address="Plot 99, Sector 62, Noida",
+
+    # Order MUST be:
+    # 1. Both Mobile Exact + Address Similarity (row 12) at top most
+    # 2. All remaining Mobile Exact matches (row 10) at first before address-only
+    # 3. All remaining Address Similarity matches (row 11 strong, row 14 possible, row 13 weak) after that
+    res_both = run_duplicate_detection(
+        customer="New Buyer",
+        address="House No. 151, Sector 4, MDC, Panchkula",
         mobile="09810169596",
-        email="hist@example.com",
+        email="new@example.com",
         sales_person="Bir Singh",
         records=records,
         record_index=idx,
     )
-    assert res_diff_addr.status == "clear"
-    assert res_diff_addr.blocked is False
-    assert res_diff_addr.mobile_matches == []
+    assert res_both.status == "high_priority_duplicate"
+    assert res_both.blocked is True
+    assert len(res_both.high_priority_matches) == 1
+    assert res_both.high_priority_matches[0].row_number == 12
+    assert res_both.high_priority_matches[0].duplicacy_priority == 1
+    assert res_both.high_priority_matches[0].mobile_matched is True
+    # mobile_matches itself puts the row matching BOTH (row 12) ahead of mobile-only (row 10)
+    assert [m.row_number for m in res_both.mobile_matches] == [12, 10]
+    assert res_both.mobile_matches[0].address_matched is True
+    assert res_both.mobile_matches[1].address_matched is False
+    # prioritized_matches gives exact end-to-end order: Both -> Mobile Exact -> Address Similarity
+    assert [m["row_number"] for m in res_both.prioritized_matches] == [12, 10, 11, 14, 13]
+    assert [m["match_source"] for m in res_both.prioritized_matches] == [
+        "both",
+        "mobile",
+        "address",
+        "address",
+        "address",
+    ]
+    assert res_both.address_matches[0].row_number == 12  # Ranked first above row 11 (address-only)
 
-    # Matching address MUST flag duplicate even when ALL non-address fields differ, returning original details
-    res_same_addr = run_duplicate_detection(
-        customer="Completely New Customer",
-        address="H.No 151, Sec-4, MDC, Panchkula",
+    # Empty address index buckets + non-empty mobile match must still trigger address fallback across all records
+    fallback_records = [
+        _rec(20, "Mobile Only Unrelated", "Flat 1, MG Road, Bengaluru", "Bir Singh", mobile="9810169596"),
+        _rec(21, "Unindexed Row", "Plot 5, Sector 99, Chandigarh", "Sukhdev", mobile="9555512345"),
+    ]
+    fallback_idx = RecordIndex(fallback_records)
+    fallback_res = run_duplicate_detection(
+        customer="Test Fallback",
+        address="CompletelyUnmatchedHamlet, UnknownState",
+        mobile="9810169596",
+        email="",
+        sales_person="Bir Singh",
+        records=fallback_records,
+        record_index=fallback_idx,
+    )
+    assert fallback_res.status == "mobile_duplicate"
+    assert fallback_res.diagnostics["fallback_used"] is True
+    assert fallback_res.diagnostics["records_compared"] == 2
+    assert [m.row_number for m in fallback_res.mobile_matches] == [20]
+
+    # Mobile-only match (different address) still blocks cleanly as mobile_duplicate and keeps address matches after
+    res_mob_only = run_duplicate_detection(
+        customer="Other Buyer",
+        address="House No. 151, Sector 4, MDC, Panchkula",
         mobile="9999000111",
-        email="other@example.com",
-        sales_person="Rajat Jain",
+        email="",
+        sales_person="Bir Singh",
         records=records,
         record_index=idx,
     )
-    assert res_same_addr.status == "address_duplicate"
-    assert res_same_addr.blocked is True
-    assert res_same_addr.address_matches[0].record["Customer"] == "Historical Buyer"
-    assert res_same_addr.address_matches[0].record["Mob. No."] == "+91 98101-69596"
-    assert res_same_addr.address_matches[0].record["Sales Person"] == "Bir Singh"
+    assert res_mob_only.blocked is True
+    assert res_mob_only.mobile_matches[0].row_number == 11
+
+    # Address-only strong match (different mobile) still blocks cleanly as address_duplicate
+    res_addr_only = run_duplicate_detection(
+        customer="New Customer",
+        address="H.No 151, Sec-4, MDC, Panchkula",
+        mobile="9777712345",
+        email="",
+        sales_person="Bir Singh",
+        records=records,
+        record_index=idx,
+    )
+    assert res_addr_only.status == "address_duplicate"
+    assert res_addr_only.blocked is True
+    assert res_addr_only.address_matches[0].record["Mob. No."] in {"9999000111", "9810169596"}
 
 
 def test_2_same_address_different_punctuation():

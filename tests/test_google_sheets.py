@@ -186,6 +186,20 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
     assert recs_search["total"] == 1
     assert recs_search["items"][0]["row_number"] == 18705
 
+    # Per-column filtering works across all columns
+    assert client.get("/api/records?row_number=18705").json()["total"] == 1
+    assert client.get("/api/records?source=excel").json()["total"] == 1
+    assert client.get("/api/records?source=google_sheet").json()["total"] == 1
+    assert client.get("/api/records?salutation=Mr").json()["total"] == 2
+    assert client.get("/api/records?customer=tarun").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?address=faridabad").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?mobile=9810115163").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?sales_person=vivek").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?sales_person=sukhdev").json()["items"][0]["row_number"] == 2
+    assert client.get("/api/records?offer_no=85991").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?date=07-12-2026").json()["items"][0]["row_number"] == 18705
+    assert client.get("/api/records?customer=Tarun&mobile=9876141557").json()["total"] == 0
+
 
 def test_local_render_cache_save_and_reload(tmp_path: Path):
     cache_file = tmp_path / "gsheet_cache.json"

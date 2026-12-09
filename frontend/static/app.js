@@ -58,6 +58,10 @@
   const nextPageBtn = document.getElementById("nextPageBtn");
   const lastPageBtn = document.getElementById("lastPageBtn");
   const refreshDataViewBtn = document.getElementById("refreshDataViewBtn");
+  const clearDataFiltersBtn = document.getElementById("clearDataFiltersBtn");
+  const colSourceFilter = document.getElementById("colSourceFilter");
+  const colSheetFilter = document.getElementById("colSheetFilter");
+  const colFilterControls = Array.from(document.querySelectorAll("[data-col-filter]"));
 
   const form = document.getElementById("quotationForm");
   const salutationSel = document.getElementById("salutation");
@@ -604,13 +608,8 @@
     };
   }
 
-  function renderRecordTable(record) {
-    const rowsHtml = COLUMNS_ORDER.map((col) => {
-      const val = record[col];
-      const disp = val ? escapeHtml(val) : '<span style="color:#94a3b8">Blank</span>';
-      return `<tr><th>${escapeHtml(col)}</th><td>${disp}</td></tr>`;
-    }).join("");
-    return `<table class="record-table"><tbody>${rowsHtml}</tbody></table>`;
+  function formatExcelCell(val) {
+    return val ? escapeHtml(val) : '<span class="cell-blank">Blank</span>';
   }
 
   function renderAddressValidation(av) {
@@ -674,7 +673,9 @@
     confirmSubmitBtn.disabled = true;
 
     let badgeHtml = `<span class="badge badge-ok">Clear</span>`;
-    if (dup.status === "mobile_duplicate" || dup.status === "address_duplicate") {
+    if (dup.status === "high_priority_duplicate") {
+      badgeHtml = `<span class="badge badge-danger">Highest Priority Duplicate (Mobile + Address)</span>`;
+    } else if (dup.status === "mobile_duplicate" || dup.status === "address_duplicate") {
       badgeHtml = `<span class="badge badge-danger">Duplicate Blocked</span>`;
     } else if (dup.status === "ownership_conflict") {
       badgeHtml = `<span class="badge badge-warn">Area Ownership Conflict</span>`;
@@ -688,20 +689,61 @@
       manualReviewBox.classList.remove("hidden");
     }
 
-    const cards = [];
+    const rows = [];
+    const seenKeys = new Set();
 
-    for (const m of dup.mobile_matches || []) {
-      cards.push(`
-        <div class="match-card">
-          <div class="match-card-head">
-            <span>Mobile Match: ${escapeHtml(m.matched_mobile)}</span>
-            <span>Sheet: ${escapeHtml(m.sheet_name)} | Excel Row #${m.row_number}</span>
-          </div>
-          ${renderRecordTable(m.record)}
-        </div>
+    function pushMatchRow(item, { matchLabel, similarity = null, isMobile = false, comps = [], record = {} }) {
+      const key = `${item.sheet_name}::${item.row_number}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+
+      const numSim = typeof similarity === "number" ? similarity : null;
+      const isRed = numSim !== null && numSim > 80;
+      const rowClass = isRed ? "dup-row-red" : isMobile ? "dup-row-mobile" : "";
+      const simClass = isRed ? "dup-sim-red" : numSim !== null && numSim >= 55 ? "dup-sim-warn" : "dup-sim-neutral";
+      const simText = numSim !== null ? `${numSim}%` : "Exact Mob";
+      const compsText = comps && comps.length ? comps.map(escapeHtml).join(" | ") : '<span class="cell-blank">--</span>';
+
+      const dataCells = COLUMNS_ORDER.map((col) => {
+        const extra = col === "Date" ? ' style="white-space:nowrap;"' : "";
+        return `<td${extra}>${formatExcelCell(record[col])}</td>`;
+      }).join("");
+
+      rows.push(`
+        <tr class="${rowClass}">
+          <td><strong>${rows.length + 1}</strong></td>
+          <td style="white-space:nowrap;"><strong>${escapeHtml(matchLabel)}</strong></td>
+          <td><span class="dup-sim-pill ${simClass}">${escapeHtml(simText)}</span></td>
+          <td><strong>${item.row_number}</strong></td>
+          <td>${escapeHtml(item.sheet_name)}</td>
+          ${dataCells}
+          <td>${compsText}</td>
+        </tr>
       `);
     }
 
+    // 1. TOP MOST: Records matched in BOTH mobile number exact match AND address similarity
+    for (const h of dup.high_priority_matches || []) {
+      pushMatchRow(h, {
+        matchLabel: "Top Priority (Mobile + Address)",
+        similarity: Number(h.similarity_score),
+        isMobile: true,
+        comps: h.matching_components,
+        record: h.record,
+      });
+    }
+
+    // 2. AT FIRST: All remaining records whose mobile number exact matched
+    for (const m of dup.mobile_matches || []) {
+      pushMatchRow(m, {
+        matchLabel: "Mobile Exact Match",
+        similarity: m.address_matched ? Number(m.address_similarity_score) : null,
+        isMobile: true,
+        record: m.record,
+      });
+    }
+
+    // 3. AFTER THAT: All remaining records from address similarity (Strong -> Possible -> Weak)
     for (const a of dup.address_matches || []) {
       const tierLabel =
         a.classification === "strong"
@@ -709,60 +751,62 @@
           : a.classification === "possible"
             ? "Possible Address Match"
             : "Weak Address Match";
-      cards.push(`
-        <div class="match-card">
-          <div class="match-card-head">
-            <span>${tierLabel} — ${a.similarity_score}% Similarity</span>
-            <span>Sheet: ${escapeHtml(a.sheet_name)} | Excel Row #${a.row_number}</span>
-          </div>
-          ${
-            a.matching_components && a.matching_components.length
-              ? `<div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
-                  <strong>Matching Components:</strong> ${a.matching_components.map(escapeHtml).join(" | ")}
-                </div>`
-              : ""
-          }
-          ${renderRecordTable(a.record)}
-        </div>
-      `);
+      pushMatchRow(a, {
+        matchLabel: tierLabel,
+        similarity: Number(a.similarity_score),
+        comps: a.matching_components,
+        record: a.record,
+      });
     }
 
-    if ((dup.address_matches || []).length === 0) {
-      for (const w of dup.weak_matches || []) {
-        cards.push(`
-          <div class="match-card">
-            <div class="match-card-head">
-              <span>Weak Locality/City Match — ${w.similarity_score}% Similarity</span>
-              <span>Sheet: ${escapeHtml(w.sheet_name)} | Excel Row #${w.row_number}</span>
-            </div>
-            ${
-              w.matching_components && w.matching_components.length
-                ? `<div style="padding:8px 10px;font-size:12.5px;background:#fff;border-bottom:1px solid #edf0f5;">
-                    <strong>Shared Broad Components:</strong> ${w.matching_components.map(escapeHtml).join(" | ")}
-                  </div>`
-                : ""
-            }
-            ${renderRecordTable(w.record)}
-          </div>
-        `);
-      }
+    for (const w of dup.weak_matches || []) {
+      pushMatchRow(w, {
+        matchLabel: "Weak Locality / City Match",
+        similarity: Number(w.similarity_score),
+        comps: w.matching_components,
+        record: w.record,
+      });
     }
 
-    if ((dup.address_matches || []).length === 0) {
-      for (const s of dup.suspicious_matches || []) {
-        cards.push(`
-          <div class="match-card">
-            <div class="match-card-head">
-              <span>Flagged Variation: ${escapeHtml(s.reason)}</span>
-              <span>Sheet: ${escapeHtml(s.sheet_name)} | Excel Row #${s.row_number}</span>
-            </div>
-            ${renderRecordTable(s.record)}
-          </div>
-        `);
-      }
+    for (const s of dup.suspicious_matches || []) {
+      pushMatchRow(s, {
+        matchLabel: `Flagged: ${s.reason || "Variation"}`,
+        similarity: typeof s.confidence === "number" ? Number(s.confidence) : null,
+        record: s.record,
+      });
     }
 
-    duplicateMatchesList.innerHTML = cards.join("");
+    if (rows.length === 0) {
+      duplicateMatchesList.innerHTML = "";
+      return;
+    }
+
+    const colHeaders = COLUMNS_ORDER.map((col) => `<th>${escapeHtml(col)}</th>`).join("");
+    duplicateMatchesList.innerHTML = `
+      <div class="dup-legend">
+        <span class="dup-legend-item"><span class="dup-swatch dup-swatch-red"></span> Red Row = Similarity &gt; 80%</span>
+        <span class="dup-legend-item"><span class="dup-swatch dup-swatch-mobile"></span> Amber Row = Mobile Exact Match (&le; 80%)</span>
+        <span class="meta-text" style="margin-left:auto;">${rows.length} matching row(s) shown in Excel table format</span>
+      </div>
+      <div class="table-scroll dup-table-scroll">
+        <table class="data-grid-table dup-excel-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Match Type</th>
+              <th>Similarity %</th>
+              <th>Row #</th>
+              <th>Sheet</th>
+              ${colHeaders}
+              <th>Matching / Shared Components</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
   }
 
   async function runCheck() {
@@ -795,7 +839,11 @@
         } else {
           showBanner("danger", "<strong>Validation Error:</strong> Please correct the highlighted fields.");
         }
-      } else if (data.duplicate_check?.status === "mobile_duplicate" || data.duplicate_check?.status === "address_duplicate") {
+      } else if (
+        data.duplicate_check?.status === "high_priority_duplicate" ||
+        data.duplicate_check?.status === "mobile_duplicate" ||
+        data.duplicate_check?.status === "address_duplicate"
+      ) {
         showBanner("danger", `<strong>Duplicate Blocked:</strong> ${escapeHtml(data.duplicate_check.summary)}`);
       } else if (data.duplicate_check?.status === "ownership_conflict") {
         showBanner("warning", `<strong>Ownership Conflict:</strong> ${escapeHtml(data.duplicate_check.summary)}`);
@@ -2010,9 +2058,38 @@
   tabAddrBtn.addEventListener("click", () => switchTab("address"));
   tabDataBtn.addEventListener("click", () => switchTab("data"));
 
+  function syncFilterActiveClasses() {
+    for (const el of colFilterControls) {
+      const key = el.getAttribute("data-col-filter");
+      const val = (el.value || "").trim();
+      const active = key === "source" ? val !== "all" && val !== "" : val !== "";
+      el.classList.toggle("col-filter-active", active);
+    }
+  }
+
+  function populateSheetSelect(selectEl, sheets, defaultLabel) {
+    if (!selectEl) return;
+    const currentVal = selectEl.value;
+    const existingOpts = Array.from(selectEl.options).map((o) => o.value);
+    const nextOpts = [""].concat(sheets || []);
+    if (JSON.stringify(existingOpts) !== JSON.stringify(nextOpts)) {
+      selectEl.innerHTML = `<option value="">${defaultLabel}</option>`;
+      for (const s of sheets || []) {
+        const opt = document.createElement("option");
+        opt.value = s;
+        opt.textContent = s;
+        selectEl.appendChild(opt);
+      }
+      if (nextOpts.includes(currentVal)) {
+        selectEl.value = currentVal;
+      }
+    }
+  }
+
   async function loadRecordsTable(page = 1) {
     state.dataPage = page;
     dataSummaryBar.textContent = "Loading records...";
+    syncFilterActiveClasses();
     const params = new URLSearchParams({
       search: dataSearchInput.value.trim(),
       source: dataSourceFilter.value,
@@ -2021,6 +2098,12 @@
       page: String(page),
       page_size: dataPageSize.value,
     });
+    for (const el of colFilterControls) {
+      const key = el.getAttribute("data-col-filter");
+      if (!key || key === "source" || key === "sheet") continue;
+      const val = (el.value || "").trim();
+      if (val) params.set(key, val);
+    }
     try {
       const res = await fetch(`/api/records?${params.toString()}`);
       const data = await res.json();
@@ -2034,21 +2117,10 @@
       state.dataTotalPages = Number(data.total_pages ?? 1);
       allDataCountBadge.textContent = totalAll.toLocaleString();
 
-      // Populate sheet filter once if needed
-      const currentSheetVal = dataSheetFilter.value;
-      const existingOpts = Array.from(dataSheetFilter.options).map((o) => o.value);
-      const nextOpts = [""].concat(data.sheets || []);
-      if (JSON.stringify(existingOpts) !== JSON.stringify(nextOpts)) {
-        dataSheetFilter.innerHTML = '<option value="">All Worksheets</option>';
-        for (const s of data.sheets || []) {
-          const opt = document.createElement("option");
-          opt.value = s;
-          opt.textContent = s;
-          dataSheetFilter.appendChild(opt);
-        }
-        if (nextOpts.includes(currentSheetVal)) {
-          dataSheetFilter.value = currentSheetVal;
-        }
+      populateSheetSelect(dataSheetFilter, data.sheets, "All Worksheets");
+      populateSheetSelect(colSheetFilter, data.sheets, "All Sheets");
+      if (colSheetFilter && colSheetFilter.value !== dataSheetFilter.value) {
+        colSheetFilter.value = dataSheetFilter.value;
       }
 
       if (total === 0) {
@@ -2097,8 +2169,45 @@
     clearTimeout(state.dataSearchTimer);
     state.dataSearchTimer = setTimeout(() => loadRecordsTable(1), 220);
   });
-  dataSourceFilter.addEventListener("change", () => loadRecordsTable(1));
-  dataSheetFilter.addEventListener("change", () => loadRecordsTable(1));
+  dataSourceFilter.addEventListener("change", () => {
+    if (colSourceFilter) colSourceFilter.value = dataSourceFilter.value;
+    loadRecordsTable(1);
+  });
+  dataSheetFilter.addEventListener("change", () => {
+    if (colSheetFilter) colSheetFilter.value = dataSheetFilter.value;
+    loadRecordsTable(1);
+  });
+  for (const el of colFilterControls) {
+    const key = el.getAttribute("data-col-filter");
+    if (key === "source") {
+      el.addEventListener("change", () => {
+        dataSourceFilter.value = el.value;
+        loadRecordsTable(1);
+      });
+    } else if (key === "sheet") {
+      el.addEventListener("change", () => {
+        dataSheetFilter.value = el.value;
+        loadRecordsTable(1);
+      });
+    } else {
+      el.addEventListener("input", () => {
+        clearTimeout(state.dataSearchTimer);
+        state.dataSearchTimer = setTimeout(() => loadRecordsTable(1), 220);
+      });
+    }
+  }
+  if (clearDataFiltersBtn) {
+    clearDataFiltersBtn.addEventListener("click", () => {
+      dataSearchInput.value = "";
+      dataSourceFilter.value = "all";
+      dataSheetFilter.value = "";
+      for (const el of colFilterControls) {
+        const key = el.getAttribute("data-col-filter");
+        el.value = key === "source" ? "all" : "";
+      }
+      loadRecordsTable(1);
+    });
+  }
   dataOrderFilter.addEventListener("change", () => loadRecordsTable(1));
   dataPageSize.addEventListener("change", () => loadRecordsTable(1));
   refreshDataViewBtn.addEventListener("click", () => loadRecordsTable(state.dataPage));

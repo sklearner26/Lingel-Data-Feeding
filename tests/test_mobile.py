@@ -56,24 +56,38 @@ def test_mobile_exact_match_same_and_different_customer_and_salesperson():
         _make_record(120, "Third Row", "9818291893 - 9953530027", "Pankaj Chawla"),
     ]
 
-    # Unit helper find_mobile_matches still normalizes single and multi-number cells
+    # Unit helper find_mobile_matches normalizes single and multi-number cells
     mob_hits = find_mobile_matches("9876141557", records)
     assert [m.row_number for m in mob_hits] == [2, 99]
 
     mob_multi = find_mobile_matches("9953530027", records)
     assert [m.row_number for m in mob_multi] == [120]
 
-    # Address-only duplicate detection ignores mobile numbers when addresses differ
+    # Combined duplicate detection blocks on mobile match even when address differs
     res = run_duplicate_detection(
         customer="Sumit Kumar",
         address="Completely Different Address, Mumbai",
         mobile="9876141557",
         email="",
-        sales_person="Sukhdev",
+        sales_person="Rajat Jain",
         records=records,
     )
-    assert res.status == "clear"
-    assert res.blocked is False
+    assert res.status == "mobile_duplicate"
+    assert res.blocked is True
+    assert [m.row_number for m in res.mobile_matches] == [2, 99]
+
+    # Multi-number cell match blocks cleanly
+    res_multi = run_duplicate_detection(
+        customer="Someone",
+        address="DLF Phase 1, Gurugram",
+        mobile="9953530027",
+        email="",
+        sales_person="Rajat Jain",
+        records=records,
+    )
+    assert res_multi.status == "mobile_duplicate"
+    assert res_multi.blocked is True
+    assert [m.row_number for m in res_multi.mobile_matches] == [120]
 
 
 def test_empty_or_invalid_mobile_does_not_false_match_blank_rows():
