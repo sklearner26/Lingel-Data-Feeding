@@ -20,7 +20,11 @@ from backend.catalog import (
 from backend.excel.excel_writer import append_record_safely
 from backend.excel.workbook_manager import WorkbookManager
 from backend.matching.duplicate_engine import DuplicateCheckResult, RecordIndex, run_duplicate_detection
-from backend.sheets.google_sheets_reader import GoogleSheetSnapshot, GoogleSheetsReader
+from backend.sheets.google_sheets_reader import (
+    GoogleSheetSnapshot,
+    GoogleSheetsReader,
+    compute_snapshot_next_row,
+)
 from backend.validators.address_validator import AddressValidationResult, validate_address
 from backend.validators.mobile_validator import validate_indian_mobile
 
@@ -196,6 +200,71 @@ def _combine_records(
     return combined
 
 
+def _build_direct_submission_record(
+    payload: dict[str, Any],
+    allowed_sales_persons: list[str],
+    allowed_dealers: list[str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Prepare record for direct save: require Offer No. only, normalize without extra validation."""
+    offer_no = " ".join(str(payload.get("offer_no") or "").strip().split())
+    if not offer_no:
+        return {"offer_no": "Offer No. is required before saving."}, {}
+
+    salutation = " ".join(str(payload.get("salutation") or "").strip().split())
+    customer = " ".join(str(payload.get("customer") or "").strip().split())
+    address = " ".join(str(payload.get("address") or "").strip().split())
+    mobile_raw = str(payload.get("mobile") or "").strip()
+    mob_val = validate_indian_mobile(mobile_raw)
+    email = str(payload.get("email") or "").strip()
+    remarks = " ".join(str(payload.get("remarks") or "").strip().split())
+
+    sales_person_raw = " ".join(str(payload.get("sales_person") or "").strip().split())
+    allowed_sp_map = {s.lower(): s for s in allowed_sales_persons}
+    cand_sp = canonicalize_sales_person(sales_person_raw) if sales_person_raw else ""
+    sales_person = (
+        allowed_sp_map.get(cand_sp.lower())
+        or allowed_sp_map.get(sales_person_raw.lower())
+        or cand_sp
+        or sales_person_raw
+    )
+
+    dealer_raw = " ".join(str(payload.get("dealer") or "").strip().split())
+    allowed_dl_map = {d.lower(): d for d in allowed_dealers}
+    cand_dl = canonicalize_dealer(dealer_raw) if dealer_raw else ""
+    dealer = (
+        allowed_dl_map.get(cand_dl.lower())
+        or allowed_dl_map.get(dealer_raw.lower())
+        or cand_dl
+        or dealer_raw
+    )
+
+    date_raw = str(payload.get("date") or "").strip()
+    formatted_date = ""
+    if date_raw:
+        for fmt in ("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+            try:
+                formatted_date = datetime.strptime(date_raw, fmt).strftime("%d-%m-%Y")
+                break
+            except ValueError:
+                continue
+    if not formatted_date:
+        formatted_date = datetime.now(timezone.utc).astimezone().strftime("%d-%m-%Y")
+
+    cleaned = {
+        "Salutation": salutation,
+        "Customer": customer,
+        "Address": address,
+        "Mob. No.": mob_val.normalized if mob_val.valid else mobile_raw,
+        "E-mail": email,
+        "Sales Person": sales_person,
+        "Offer No.": offer_no,
+        "Dealer": dealer,
+        "Remarks": remarks,
+        "Date": formatted_date,
+    }
+    return {}, cleaned
+
+
 class SubmissionService:
     """Coordinates validation, duplicate checking, and atomic Excel record insertion."""
 
@@ -331,7 +400,7 @@ class SubmissionService:
         }
 
     def submit_record(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Acquire lock, validate (including mandatory Offer No.), re-check duplicates, and append row."""
+        """Acquire lock, verify Offer No. is present, and append directly as next row without duplicate/field blocking."""
         gsheet_configured = bool(self.sheets_reader is not None and self.sheets_reader.is_configured())
         excel_available = self.manager.is_available()
 
@@ -343,92 +412,58 @@ class SubmissionService:
                 "field_errors": {},
             }
 
-        confirm_manual_review = bool(payload.get("confirm_manual_review", False))
-
         with self.manager.get_lock():
             if excel_available:
                 wb_data = self.manager.get_workbook_data(use_cache=False)
                 sales_persons = wb_data.sales_persons
                 dealers = wb_data.dealers
-                excel_records = wb_data.records
-                excel_sig = (wb_data.mtime_ns, wb_data.size_bytes)
             else:
+                wb_data = None
                 sales_persons, dealers = self._fallback_dropdown_lists()
-                excel_records = []
-                excel_sig = (0, 0)
 
-            gsheet_snap = self._get_gsheet_snapshot(force_refresh=False)
-            if gsheet_configured and (gsheet_snap is None or not gsheet_snap.connected):
-                err = gsheet_snap.error if gsheet_snap and gsheet_snap.error else "Unable to reach connected Google Sheet."
-                return {
-                    "ok": False,
-                    "status": "file_write_failure",
-                    "message": f"Connected Google Sheet is unavailable: {err}",
-                    "field_errors": {},
-                }
+            raw_target_row = payload.get("target_row")
+            parsed_target_row: int | None = None
+            if raw_target_row is not None and str(raw_target_row).strip() != "":
+                try:
+                    parsed_target_row = int(str(raw_target_row).strip())
+                except (TypeError, ValueError):
+                    return {
+                        "ok": False,
+                        "status": "validation_error",
+                        "message": "Row number must be a valid integer (2 or higher).",
+                        "field_errors": {"target_row": "Row number must be a valid integer (2 or higher)."},
+                    }
+                if parsed_target_row < 2:
+                    return {
+                        "ok": False,
+                        "status": "validation_error",
+                        "message": "Row number must be 2 or higher (below header row).",
+                        "field_errors": {"target_row": "Row number must be 2 or higher."},
+                    }
 
-            all_records, record_index = self._get_indexed_records(
-                excel_records=excel_records,
-                excel_sig=excel_sig,
-                gsheet_snap=gsheet_snap,
-            )
-
-            field_errors, cleaned, addr_validation = _validate_fields(
+            field_errors, cleaned = _build_direct_submission_record(
                 payload,
                 sales_persons,
                 dealers,
-                require_offer_no=True,
             )
 
             if field_errors:
-                msg = (
-                    field_errors["offer_no"]
-                    if len(field_errors) == 1 and "offer_no" in field_errors
-                    else "Please fix the highlighted validation errors (Offer No. is required before saving)."
-                )
                 return {
                     "ok": False,
                     "status": "validation_error",
-                    "message": msg,
+                    "message": field_errors["offer_no"],
                     "field_errors": field_errors,
-                    "address_validation": addr_validation,
                 }
 
-            # Re-run duplicate detection against freshest Google Sheet + Excel state
-            dup_result = run_duplicate_detection(
-                customer=cleaned["Customer"],
-                address=cleaned["Address"],
-                mobile=cleaned["Mob. No."],
-                email=cleaned["E-mail"],
-                sales_person=cleaned["Sales Person"],
-                records=all_records,
-                record_index=record_index,
-            )
-
-            if dup_result.blocked:
-                return {
-                    "ok": False,
-                    "status": dup_result.status,
-                    "message": dup_result.summary,
-                    "field_errors": {},
-                    "address_validation": addr_validation,
-                    "duplicate_check": _serialize_duplicate_result(dup_result),
-                }
-
-            if dup_result.requires_manual_review and not confirm_manual_review:
-                return {
-                    "ok": False,
-                    "status": dup_result.status,
-                    "message": dup_result.summary,
-                    "field_errors": {},
-                    "address_validation": addr_validation,
-                    "duplicate_check": _serialize_duplicate_result(dup_result),
-                }
-
-            # Primary target: connected Google Sheet (active quotation worksheet), refreshed immediately
+            # Primary target: connected Google Sheet (next blank row or explicit target_row), refreshed immediately
             if gsheet_configured and self.sheets_reader is not None:
                 try:
-                    target_sheet, inserted_row = self.sheets_reader.append_record(cleaned)
+                    if parsed_target_row is not None:
+                        target_sheet, inserted_row = self.sheets_reader.append_record(
+                            cleaned, target_row=parsed_target_row
+                        )
+                    else:
+                        target_sheet, inserted_row = self.sheets_reader.append_record(cleaned)
                     self.invalidate_record_index()
                     refreshed_snap = self.sheets_reader.fetch_snapshot(force_refresh=False)
                     verified_location = self._save_verified_location(
@@ -446,6 +481,11 @@ class SubmissionService:
                     }
 
                 total_gs = refreshed_snap.total_records if refreshed_snap else 0
+                next_sheet, next_blank = (
+                    compute_snapshot_next_row(refreshed_snap)
+                    if refreshed_snap is not None
+                    else (target_sheet, inserted_row + 1)
+                )
                 return {
                     "ok": True,
                     "status": "inserted",
@@ -456,6 +496,8 @@ class SubmissionService:
                     ),
                     "inserted_row": inserted_row,
                     "target_sheet": target_sheet,
+                    "next_blank_row": next_blank,
+                    "primary_sheet": next_sheet,
                     "backup_created": None,
                     "total_records": total_gs,
                     "total_scanned_records": total_gs,
@@ -463,18 +505,26 @@ class SubmissionService:
                     "synced_at_iso": refreshed_snap.synced_at_iso if refreshed_snap else None,
                     "record": cleaned,
                     "verified_location": verified_location,
-                    "address_validation": addr_validation,
-                    "duplicate_check": _serialize_duplicate_result(dup_result),
                 }
 
             # Fallback only when Google Sheet is not configured (e.g., standalone local Excel workbook tests)
+            assert wb_data is not None
             try:
-                inserted_row, backup_path = append_record_safely(
-                    active_path=self.manager.active_path,
-                    backup_dir=self.manager.backup_dir,
-                    target_sheet=wb_data.primary_sheet,
-                    record=cleaned,
-                )
+                if parsed_target_row is not None:
+                    inserted_row, backup_path = append_record_safely(
+                        active_path=self.manager.active_path,
+                        backup_dir=self.manager.backup_dir,
+                        target_sheet=wb_data.primary_sheet,
+                        record=cleaned,
+                        target_row=parsed_target_row,
+                    )
+                else:
+                    inserted_row, backup_path = append_record_safely(
+                        active_path=self.manager.active_path,
+                        backup_dir=self.manager.backup_dir,
+                        target_sheet=wb_data.primary_sheet,
+                        record=cleaned,
+                    )
                 self.invalidate_record_index()
                 updated_wb = self.manager.get_workbook_data(use_cache=False)
                 verified_location = self._save_verified_location(
@@ -491,6 +541,10 @@ class SubmissionService:
                     "field_errors": {},
                 }
 
+            excel_next = max(
+                (int(r["_row_number"]) for r in updated_wb.records if r["_sheet_name"] == wb_data.primary_sheet),
+                default=1,
+            ) + 1
             return {
                 "ok": True,
                 "status": "inserted",
@@ -500,13 +554,13 @@ class SubmissionService:
                 ),
                 "inserted_row": inserted_row,
                 "target_sheet": wb_data.primary_sheet,
+                "next_blank_row": excel_next,
+                "primary_sheet": wb_data.primary_sheet,
                 "backup_created": backup_path.name,
                 "total_records": updated_wb.primary_record_count,
                 "total_scanned_records": updated_wb.total_scanned_records,
                 "record": cleaned,
                 "verified_location": verified_location,
-                "address_validation": addr_validation,
-                "duplicate_check": _serialize_duplicate_result(dup_result),
             }
 
     def _save_verified_location(

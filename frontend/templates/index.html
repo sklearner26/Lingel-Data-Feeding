@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Smart Quotation Data Feeding</title>
-  <link rel="stylesheet" href="/static/style.css?v=16" />
+  <link rel="stylesheet" href="/static/style.css?v=17" />
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -233,6 +233,23 @@
         <div class="form-actions">
           <button type="button" id="checkBtn" class="btn btn-secondary">Validate &amp; Check</button>
           <button type="button" id="submitBtn" class="btn btn-primary">Save Record to Excel</button>
+          <div class="save-row-meta">
+            <span id="nextBlankRowBadge" class="next-row-pill" title="Next available blank row in active sheet">
+              Next Blank Row: <strong>--</strong>
+            </span>
+            <label for="targetRowInput" class="target-row-label">Save on Row #:</label>
+            <input
+              type="number"
+              id="targetRowInput"
+              name="target_row"
+              class="target-row-input"
+              min="2"
+              step="1"
+              placeholder="Auto"
+              title="Leave blank to auto-save at Next Blank Row, or enter a custom row number"
+            />
+            <small class="field-error" id="err-target_row"></small>
+          </div>
           <button type="button" id="resetBtn" class="btn btn-ghost">Reset</button>
         </div>
       </form>
@@ -513,6 +530,6 @@
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
     crossorigin=""
   ></script>
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=21"></script>
 </body>
 </html>

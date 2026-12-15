@@ -73,6 +73,8 @@
   const dealerHidden = document.getElementById("dealer");
   const remarksInput = document.getElementById("remarks");
   const offerNoInput = document.getElementById("offerNo");
+  const targetRowInput = document.getElementById("targetRowInput");
+  const nextBlankRowBadge = document.getElementById("nextBlankRowBadge");
   const datePicker = document.getElementById("datePicker");
   const dateDisplayBadge = document.getElementById("dateDisplayBadge");
 
@@ -488,6 +490,26 @@
     emptyText: "No matching Dealer found — click '+ Add New' to add.",
   });
 
+  function updateNextBlankRowUI(nextRow, sheetName = "") {
+    if (!nextBlankRowBadge) return;
+    if (nextRow !== null && nextRow !== undefined && Number(nextRow) >= 2) {
+      const n = Number(nextRow);
+      nextBlankRowBadge.innerHTML = `Next Blank Row: <strong>${n.toLocaleString()}</strong>`;
+      nextBlankRowBadge.title = sheetName
+        ? `Active Sheet: ${sheetName} (next empty quotation row: ${n})`
+        : `Next empty quotation row: ${n}`;
+      if (targetRowInput) {
+        targetRowInput.placeholder = `Auto (${n})`;
+      }
+    } else {
+      nextBlankRowBadge.innerHTML = "Next Blank Row: <strong>--</strong>";
+      nextBlankRowBadge.title = "Connect Google Sheet or upload Excel to detect next row";
+      if (targetRowInput) {
+        targetRowInput.placeholder = "Auto";
+      }
+    }
+  }
+
   function updateGoogleSheetPill(gs) {
     syncSheetBtn.classList.remove("hidden");
     gsheetStatus.classList.remove("hidden");
@@ -510,6 +532,9 @@
       syncTimestampText.textContent = gs.synced_at_iso
         ? `Google Sheet synced: ${gs.synced_at_iso}`
         : "Google Sheet connected";
+      if (gs.next_blank_row) {
+        updateNextBlankRowUI(gs.next_blank_row, gs.primary_sheet || "");
+      }
     } else {
       gsheetStatus.className = "badge badge-warn";
       gsheetStatus.textContent = "Google Sheet Offline";
@@ -531,6 +556,7 @@
       salesPersonCombo.setItems(data.sales_persons || []);
       dealerCombo.setItems(data.dealers || []);
       updateGoogleSheetPill(data.google_sheet);
+      updateNextBlankRowUI(data.next_blank_row, data.primary_sheet || "");
 
       const gCount = data.google_sheet?.connected ? data.google_sheet.total_records : 0;
       const xCount = state.workbookAvailable ? data.total_scanned_records : 0;
@@ -605,6 +631,10 @@
       dealer: dealerCombo.getValue() || dealerCombo.getTypedText(),
       remarks: remarksInput.value,
       date: isoToDDMMYYYY(datePicker.value),
+      target_row:
+        targetRowInput && targetRowInput.value.trim() !== ""
+          ? Number(targetRowInput.value.trim())
+          : null,
       confirm_manual_review: confirmReview,
       address_verification: state.addressVerification,
     };
@@ -872,6 +902,17 @@
       return;
     }
 
+    const rawRowStr = targetRowInput ? targetRowInput.value.trim() : "";
+    if (rawRowStr !== "") {
+      const parsedRow = Number(rawRowStr);
+      if (!Number.isInteger(parsedRow) || parsedRow < 2) {
+        showFieldErrors({ target_row: "Row number must be 2 or higher." });
+        showBanner("danger", "<strong>Invalid Row Number:</strong> Enter a valid integer row number (2 or higher), or leave blank for auto.");
+        targetRowInput?.focus();
+        return;
+      }
+    }
+
     submitBtn.disabled = true;
     confirmSubmitBtn.disabled = true;
     try {
@@ -900,6 +941,12 @@
           "success",
           `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)}${storageNote}`
         );
+        if (targetRowInput) {
+          targetRowInput.value = "";
+        }
+        if (data.next_blank_row) {
+          updateNextBlankRowUI(data.next_blank_row, data.primary_sheet || data.target_sheet || "");
+        }
         await refreshStatus();
       } else if (data.status === "workbook_unavailable") {
         showBanner("warning", `<strong>Workbook Unavailable:</strong> ${escapeHtml(data.message)}`);

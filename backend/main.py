@@ -23,7 +23,7 @@ from backend.services.geocode_service import (
     search_address_location,
 )
 from backend.services.submission_service import SubmissionService
-from backend.sheets.google_sheets_reader import GoogleSheetsReader
+from backend.sheets.google_sheets_reader import GoogleSheetsReader, compute_snapshot_next_row
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMPLATES = Jinja2Templates(directory=str(FRONTEND_DIR / "templates"))
@@ -49,6 +49,7 @@ class QuotationPayload(BaseModel):
     dealer: str | None = ""
     remarks: str | None = ""
     date: str = ""
+    target_row: int | None = Field(default=None, ge=2)
     confirm_manual_review: bool = False
     address_verification: AddressVerificationMeta | None = None
 
@@ -143,6 +144,11 @@ def create_app(
                 "error": "Google Sheet credentials not configured yet.",
             }
         snap = gs_reader.fetch_snapshot(force_refresh=force_refresh)
+        active_sheet, next_blank_row = (
+            (snap.primary_sheet, snap.next_blank_row)
+            if snap.primary_sheet and snap.next_blank_row
+            else compute_snapshot_next_row(snap)
+        )
         return {
             "configured": True,
             "connected": snap.connected,
@@ -151,6 +157,8 @@ def create_app(
             "spreadsheet_title": snap.spreadsheet_title,
             "total_records": snap.total_records,
             "sheets": snap.sheets_summary,
+            "primary_sheet": active_sheet,
+            "next_blank_row": next_blank_row,
             "synced_at_iso": snap.synced_at_iso,
             "from_local_cache": snap.from_local_cache,
             "error": snap.error,
@@ -172,7 +180,8 @@ def create_app(
             return {
                 "workbook_available": False,
                 "workbook_name": wb_manager.active_path.name,
-                "primary_sheet": None,
+                "primary_sheet": gs_info.get("primary_sheet"),
+                "next_blank_row": gs_info.get("next_blank_row"),
                 "total_records": 0,
                 "total_scanned_records": 0,
                 "sheets": [],
@@ -186,10 +195,20 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to read workbook: {exc}") from exc
 
+        excel_next_row = max(
+            (int(r["_row_number"]) for r in wb_data.records if r["_sheet_name"] == wb_data.primary_sheet),
+            default=1,
+        ) + 1
+        active_next_row = (
+            gs_info.get("next_blank_row")
+            if gs_info.get("connected") and gs_info.get("next_blank_row")
+            else excel_next_row
+        )
         return {
             "workbook_available": True,
             "workbook_name": wb_manager.active_path.name,
-            "primary_sheet": wb_data.primary_sheet,
+            "primary_sheet": gs_info.get("primary_sheet") if gs_info.get("connected") else wb_data.primary_sheet,
+            "next_blank_row": active_next_row,
             "total_records": wb_data.primary_record_count,
             "total_scanned_records": wb_data.total_scanned_records,
             "sheets": [
@@ -251,6 +270,7 @@ def create_app(
         snap = target_reader.fetch_snapshot(force_refresh=True)
         if gs_reader is None:
             submission_service.sheets_reader = target_reader
+        active_sheet, next_blank_row = compute_snapshot_next_row(snap)
         return {
             "ok": snap.connected,
             "google_sheet": {
@@ -260,6 +280,8 @@ def create_app(
                 "spreadsheet_title": snap.spreadsheet_title,
                 "total_records": snap.total_records,
                 "sheets": snap.sheets_summary,
+                "primary_sheet": active_sheet,
+                "next_blank_row": next_blank_row,
                 "synced_at_iso": snap.synced_at_iso,
                 "from_local_cache": snap.from_local_cache,
                 "error": snap.error,

@@ -78,8 +78,8 @@ def test_workbook_unavailable_and_upload_workflow(tmp_path: Path):
 def test_submission_flows_and_restart_persistence(tmp_path: Path):
     client, manager = _make_client(tmp_path, with_workbook=True)
 
-    # 1. Matching mobile with a different address blocks as mobile_duplicate
-    dup_mob = client.post("/api/submit", json={
+    # 1. /api/check still detects mobile duplicates even when address differs
+    dup_mob_chk = client.post("/api/check", json={
         "salutation": "Mr.",
         "customer": "Other Person",
         "address": "House 99, Sector 12, Noida",
@@ -88,24 +88,11 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "offer_no": "70001/1",
         "date": "28-11-2026",
     }).json()
-    assert dup_mob["ok"] is False
-    assert dup_mob["status"] == "mobile_duplicate"
+    assert dup_mob_chk["ok"] is False
+    assert dup_mob_chk["status"] == "mobile_duplicate"
 
-    # 2. Matching address under same OR different salesperson is blocked as address_duplicate
-    dup_addr = client.post("/api/submit", json={
-        "salutation": "Mr.",
-        "customer": "Different Name",
-        "address": "H.No 25, Blk B, Civil Lines, Allahabad",
-        "mobile": "9111222333",
-        "sales_person": "Sukhdev",
-        "offer_no": "70001/2",
-        "date": "28-11-2026",
-    }).json()
-    assert dup_addr["ok"] is False
-    assert dup_addr["status"] == "address_duplicate"
-
-    # 3. Matching address under a DIFFERENT salesperson is still blocked strictly by address
-    dup_addr_diff_sp = client.post("/api/submit", json={
+    # 2. /api/check detects address duplicates under same or different salesperson
+    dup_addr_chk = client.post("/api/check", json={
         "salutation": "Mr.",
         "customer": "Different Name",
         "address": "H.No 25, Blk B, Civil Lines, Allahabad",
@@ -113,13 +100,12 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "sales_person": "Bir Singh",
         "offer_no": "70001/3",
         "date": "28-11-2026",
-        "confirm_manual_review": False,
     }).json()
-    assert dup_addr_diff_sp["ok"] is False
-    assert dup_addr_diff_sp["status"] == "address_duplicate"
-    assert dup_addr_diff_sp["duplicate_check"]["address_matches"][0]["record"]["Sales Person"] == "Sukhdev"
+    assert dup_addr_chk["ok"] is False
+    assert dup_addr_chk["status"] == "address_duplicate"
+    assert dup_addr_chk["duplicate_check"]["address_matches"][0]["record"]["Sales Person"] == "Sukhdev"
 
-    # 3b. Missing Offer No. MUST deny saving
+    # 3. Missing Offer No. MUST deny saving via /api/submit
     missing_offer = client.post("/api/submit", json={
         "salutation": "Ms.",
         "customer": "Priya Nair",
@@ -134,7 +120,22 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
     assert missing_offer["status"] == "validation_error"
     assert "offer_no" in missing_offer["field_errors"]
 
-    # 4. Unique customer inserted cleanly
+    # 4. Saving WITH Offer No. adds record directly even without mobile/validation blocking
+    direct_dup_save = client.post("/api/submit", json={
+        "salutation": "",
+        "customer": "Ludhiana Showroom",
+        "address": "House No 25, Block B, Civil Lines, Prayagraj",
+        "mobile": "",
+        "sales_person": "Bir Singh",
+        "offer_no": "70001/4",
+        "date": "28-11-2026",
+    }).json()
+    assert direct_dup_save["ok"] is True
+    assert direct_dup_save["status"] == "inserted"
+    assert direct_dup_save["inserted_row"] == 3
+    assert direct_dup_save["record"]["Offer No."] == "70001/4"
+
+    # 5. Another customer inserted sequentially at next row 4
     ok_resp = client.post("/api/submit", json={
         "salutation": "Ms.",
         "customer": "Priya Nair",
@@ -149,21 +150,21 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
     }).json()
     assert ok_resp["ok"] is True
     assert ok_resp["status"] == "inserted"
-    assert ok_resp["inserted_row"] == 3
+    assert ok_resp["inserted_row"] == 4
     assert ok_resp["record"]["Offer No."] == "70002/1"
-    assert ok_resp["total_records"] == 2
+    assert ok_resp["total_records"] == 3
 
-    # 5. Download updated Excel works
+    # 6. Download updated Excel works
     dl = client.get("/api/download")
     assert dl.status_code == 200
     assert len(dl.content) > 1000
 
-    # 6. Simulate app restart on same persistent data_dir
+    # 7. Simulate app restart on same persistent data_dir
     new_manager = WorkbookManager(excel_path=manager.active_path, data_dir=manager.data_dir)
     new_client = TestClient(create_app(manager=new_manager))
     status = new_client.get("/api/status").json()
     assert status["workbook_available"] is True
-    assert status["total_records"] == 2
+    assert status["total_records"] == 3
 
 
 def test_dealer_cannot_be_added_as_sales_person(tmp_path: Path):
@@ -190,5 +191,6 @@ def test_simultaneous_duplicate_submission_blocked_by_lock(tmp_path: Path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         r1, r2 = list(pool.map(lambda _: _send(), range(2)))
 
-    statuses = sorted([r1["status"], r2["status"]])
-    assert statuses == ["high_priority_duplicate", "inserted"]
+    assert r1["status"] == "inserted"
+    assert r2["status"] == "inserted"
+    assert sorted([r1["inserted_row"], r2["inserted_row"]]) == [3, 4]

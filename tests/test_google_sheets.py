@@ -33,6 +33,7 @@ class _StubSheetsReader(GoogleSheetsReader):
         self,
         record: dict,
         target_sheet: str | None = None,
+        target_row: int | None = None,
     ) -> tuple[str, int]:
         # Pick active worksheet matching fetch_snapshot summary (highest record_count)
         summary = self._stub_snapshot.sheets_summary or [{"sheet_name": "Start From-67378- Offer No.", "record_count": 0}]
@@ -42,7 +43,7 @@ class _StubSheetsReader(GoogleSheetsReader):
             for r in self._stub_snapshot.records
             if (r.get("_raw_sheet_title") or "") == active_sheet
         ]
-        next_row = (max(existing_rows) + 1) if existing_rows else 2
+        next_row = int(target_row) if target_row is not None else ((max(existing_rows) + 1) if existing_rows else 2)
         col_map = {
             "Salutation": 1,
             "Customer": 2,
@@ -144,6 +145,8 @@ def test_google_sheet_only_check_and_excel_save_requirement(tmp_path: Path):
     assert st["workbook_available"] is False
     assert st["google_sheet"]["connected"] is True
     assert st["google_sheet"]["total_records"] == 1
+    assert st["next_blank_row"] == 18706
+    assert st["google_sheet"]["next_blank_row"] == 18706
     assert "Abhishek Pathak" in st["sales_persons"]
 
     # Check detects matching address from Google Sheet even with no Excel file uploaded (address-only matching)
@@ -193,12 +196,13 @@ def test_google_sheet_only_check_and_excel_save_requirement(tmp_path: Path):
     assert sub_ok["storage"] == "google_sheet"
     assert sub_ok["target_sheet"] == "Start From-67378- Offer No."
     assert sub_ok["inserted_row"] == 18706
+    assert sub_ok["next_blank_row"] == 18707
     assert sub_ok["record"]["Offer No."] == "84509/1"
     assert sub_ok["total_records"] == 2
     assert len(stub.appended_rows) == 1
 
-    # Immediate re-check/resubmit sees newly refreshed Google Sheet row as duplicate
-    dup_recheck = client.post("/api/submit", json={
+    # /api/check still flags matching newly refreshed Google Sheet row as duplicate
+    dup_recheck = client.post("/api/check", json={
         "salutation": "Mr.",
         "customer": "Fresh Buyer Duplicate",
         "address": "Plot 9, Sector 18, Noida, Uttar Pradesh 201301",
@@ -208,7 +212,40 @@ def test_google_sheet_only_check_and_excel_save_requirement(tmp_path: Path):
         "date": "07-12-2026",
     }).json()
     assert dup_recheck["ok"] is False
-    assert dup_recheck["status"] == "high_priority_duplicate"
+    assert dup_recheck["status"] == "address_duplicate" or dup_recheck["duplicate_check"]["status"] == "high_priority_duplicate"
+    assert dup_recheck["duplicate_check"]["blocked"] is True
+
+    # Submitting with Offer No. directly saves next row even without mobile or duplicate blocking
+    direct_save = client.post("/api/submit", json={
+        "salutation": "",
+        "customer": "Ludhiana Showroom",
+        "address": "Plot 9, Sector 18, Noida, Uttar Pradesh 201301",
+        "mobile": "",
+        "sales_person": "Kunal Wagadre",
+        "offer_no": "84509/2",
+        "date": "15-12-2026",
+    }).json()
+    assert direct_save["ok"] is True
+    assert direct_save["status"] == "inserted"
+    assert direct_save["inserted_row"] == 18707
+    assert direct_save["next_blank_row"] == 18708
+    assert direct_save["record"]["Offer No."] == "84509/2"
+
+    # Explicit custom target_row saves directly on that exact row number
+    custom_row_resp = client.post("/api/submit", json={
+        "salutation": "Mr.",
+        "customer": "Explicit Row Buyer",
+        "address": "Plot 10, Sector 18, Noida",
+        "mobile": "9811009988",
+        "sales_person": "Bir Singh",
+        "offer_no": "84509/9",
+        "target_row": 18720,
+        "date": "15-12-2026",
+    }).json()
+    assert custom_row_resp["ok"] is True
+    assert custom_row_resp["inserted_row"] == 18720
+    assert custom_row_resp["next_blank_row"] == 18721
+    assert client.get("/api/status").json()["next_blank_row"] == 18721
 
 
 def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
@@ -251,8 +288,8 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
     }).json()
     assert len(chk_hist["duplicate_check"]["address_matches"]) == 1
 
-    # Newer Google Sheet-only record blocks submit by address
-    sub_blocked = client.post("/api/submit", json={
+    # /api/check detects newer Google Sheet-only address duplicate, while /api/submit inserts directly when Offer No. is given
+    chk_blocked = client.post("/api/check", json={
         "customer": "Different Customer",
         "address": "959, Sec-17, Faridabad",
         "mobile": "9999999992",
@@ -260,8 +297,8 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
         "offer_no": "85999/1",
         "date": "07-12-2026",
     }).json()
-    assert sub_blocked["ok"] is False
-    assert sub_blocked["status"] == "address_duplicate"
+    assert chk_blocked["ok"] is False
+    assert chk_blocked["status"] == "address_duplicate"
 
     # Refresh endpoint works
     ref = client.post("/api/sheets/refresh")
@@ -428,13 +465,24 @@ def test_google_sheets_append_record_selects_active_worksheet_and_refreshes(tmp_
         def __init__(self, title: str, rows: list[list[str]]) -> None:
             self.title = title
             self.rows = rows
+            self.row_count = len(rows)
+            self.updated_ranges: list[str] = []
 
         def get_all_values(self):
             return list(self.rows)
 
-        def append_row(self, values, value_input_option="RAW", insert_data_option=None, table_range=None):
-            self.rows.append([str(v) if isinstance(v, int) else v for v in values])
-            return {"updates": {"updatedRange": f"'{self.title}'!A{len(self.rows)}:J{len(self.rows)}"}}
+        def add_rows(self, count: int):
+            for _ in range(count):
+                self.rows.append([""] * 10)
+            self.row_count = len(self.rows)
+
+        def update(self, values, range_name=None, value_input_option="RAW"):
+            self.updated_ranges.append(str(range_name))
+            row_idx = int(str(range_name).split(":")[0][1:])
+            while len(self.rows) < row_idx:
+                self.rows.append([""] * 10)
+            self.rows[row_idx - 1] = [str(v) if isinstance(v, int) else v for v in values[0]]
+            return {"updatedRange": f"'{self.title}'!{range_name}"}
 
     ws_old = _FakeWorksheet(
         "Sheet1",
@@ -443,12 +491,20 @@ def test_google_sheets_append_record_selects_active_worksheet_and_refreshes(tmp_
             ["Mr.", "Old Buyer", "Sector 1, Noida", "9811000001", "", "Sukhdev", "1001/1", "", "", "01-01-2023"],
         ],
     )
+    # Include an internal completely blank gap row (row 3) AND trailing Date-only rows (rows 6-8)
+    # to confirm writer NEVER inserts in a gap and ignores Date-only template rows,
+    # writing strictly into row 6 right after row 5 ('86148/1').
     ws_active = _FakeWorksheet(
         "Start From-67378- Offer No.",
         [
             ["", "Customer", "Address", "Mob. No.", "E-mail", "Sales Person", "Offer No.", "Dealer", "Remarks", "Date"],
             ["Mr.", "Buyer 1", "Sector 10, Noida", "9811000002", "", "Bir Singh", "67380/1", "", "", "01-12-2026"],
-            ["Ms.", "Buyer 2", "Sector 15, Noida", "9811000003", "", "Bir Singh", "67381/1", "", "", "05-12-2026"],
+            ["", "", "", "", "", "", "", "", "", ""],
+            ["Ms.", "Buyer 2", "Sector 15, Noida", "9811000003", "", "Bir Singh", "86147/1", "", "", "05-12-2026"],
+            ["", "Ludhiana Showroom", "House No.-1,Block-A1,South City Road,Ludhiana", "", "", "Kunal Wagadre", "86148/1", "", "", "15-12-2026"],
+            ["", "", "", "", "", "", "", "", "", "15-12-2026"],
+            ["", "", "", "", "", "", "", "", "", "15-12-2026"],
+            ["", "", "", "", "", "", "", "", "", "15-12-2026"],
         ],
     )
 
@@ -476,21 +532,45 @@ def test_google_sheets_append_record_selects_active_worksheet_and_refreshes(tmp_
 
     target_sheet, row_num = reader.append_record({
         "Salutation": "Mr.",
-        "Customer": "New Sheet Buyer",
+        "Customer": "New Offer Buyer",
         "Address": "Plot 12, Sector 40, Noida",
-        "Mob. No.": "9876543210",
+        "Mob. No.": "",
         "E-mail": "new@example.com",
-        "Sales Person": "Bir Singh",
-        "Offer No.": "84510/1",
+        "Sales Person": "Kunal Wagadre",
+        "Offer No.": "86149/1",
         "Dealer": "",
         "Remarks": "Direct save",
         "Date": "15-12-2026",
     })
 
     assert target_sheet == "Start From-67378- Offer No."
-    assert row_num == 4
-    assert ws_active.rows[-1][1] == "New Sheet Buyer"
-    assert ws_active.rows[-1][6] == "84510/1"
+    assert row_num == 6
+    assert ws_active.updated_ranges == ["A6:J6"]
+    assert ws_active.rows[2] == ["", "", "", "", "", "", "", "", "", ""]  # Blank gap untouched
+    assert ws_active.rows[5][1] == "New Offer Buyer"
+    assert ws_active.rows[5][6] == "86149/1"
     snap = reader.fetch_snapshot(force_refresh=False)
-    assert snap.total_records == 4
-    assert any(r["_display"]["Offer No."] == "84510/1" for r in snap.records)
+    assert any(r["_row_number"] == 6 and r["_display"]["Offer No."] == "86149/1" for r in snap.records)
+    assert snap.next_blank_row == 7
+
+    # Custom target_row writes explicitly to that exact row (expanding grid if needed)
+    target_sheet2, row_num2 = reader.append_record(
+        {
+            "Salutation": "Mr.",
+            "Customer": "Custom Row Buyer",
+            "Address": "Sector 20, Noida",
+            "Mob. No.": "9911223344",
+            "E-mail": "",
+            "Sales Person": "Kunal Wagadre",
+            "Offer No.": "86150/1",
+            "Dealer": "",
+            "Remarks": "",
+            "Date": "15-12-2026",
+        },
+        target_row=10,
+    )
+    assert target_sheet2 == "Start From-67378- Offer No."
+    assert row_num2 == 10
+    assert ws_active.updated_ranges[-1] == "A10:J10"
+    assert ws_active.rows[9][6] == "86150/1"
+    assert reader.fetch_snapshot(force_refresh=False).next_blank_row == 11

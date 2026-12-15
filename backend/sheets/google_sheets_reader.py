@@ -22,6 +22,7 @@ from backend.config import (
     SAVED_GOOGLE_SHEET_CONFIG_PATH,
 )
 from backend.excel.excel_reader import _parse_date_sort_key, build_indexed_record, detect_header_from_rows
+from backend.matching.normalizer import is_blank
 
 READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -173,6 +174,39 @@ class GoogleSheetSnapshot:
     synced_at_iso: str | None = None
     from_local_cache: bool = False
     error: str | None = None
+    primary_sheet: str | None = None
+    next_blank_row: int | None = None
+
+
+def compute_snapshot_next_row(snapshot: GoogleSheetSnapshot) -> tuple[str | None, int | None]:
+    """Return (active_sheet_title, next_blank_row) for a connected GoogleSheetSnapshot."""
+    if not snapshot.connected:
+        return None, None
+    active_sheet: str | None = None
+    header_row = 1
+    if snapshot.sheets_summary:
+        best = max(
+            snapshot.sheets_summary,
+            key=lambda s: (int(s.get("record_count", 0)), str(s.get("sheet_name", ""))),
+        )
+        active_sheet = best.get("sheet_name") or None
+        header_row = int(best.get("header_row") or 1)
+    if not active_sheet and snapshot.records:
+        counts: dict[str, int] = {}
+        for rec in snapshot.records:
+            sname = rec.get("_raw_sheet_title") or ""
+            counts[sname] = counts.get(sname, 0) + 1
+        if counts:
+            active_sheet = max(counts, key=lambda k: counts[k])
+    if not active_sheet:
+        return None, None
+    sheet_rows = [
+        int(rec["_row_number"])
+        for rec in snapshot.records
+        if (rec.get("_raw_sheet_title") or "") == active_sheet
+    ]
+    next_row = (max(sheet_rows) + 1) if sheet_rows else (header_row + 1)
+    return active_sheet, next_row
 
 
 class GoogleSheetsReader:
@@ -370,7 +404,7 @@ class GoogleSheetsReader:
                     rec["_raw_sheet_title"] = sheet_title
                     records.append(rec)
 
-            return GoogleSheetSnapshot(
+            snap = GoogleSheetSnapshot(
                 connected=True,
                 spreadsheet_title=payload.get("spreadsheet_title"),
                 spreadsheet_id=payload.get("spreadsheet_id", self.spreadsheet_id),
@@ -382,6 +416,8 @@ class GoogleSheetsReader:
                 from_local_cache=True,
                 error=None,
             )
+            snap.primary_sheet, snap.next_blank_row = compute_snapshot_next_row(snap)
+            return snap
         except Exception:
             return None
 
@@ -444,7 +480,11 @@ class GoogleSheetsReader:
                         rec["_raw_sheet_title"] = ws.title
                         all_records.append(rec)
                         sheet_count += 1
-                sheets_summary.append({"sheet_name": ws.title, "record_count": sheet_count})
+                sheets_summary.append({
+                    "sheet_name": ws.title,
+                    "record_count": sheet_count,
+                    "header_row": header_row,
+                })
 
             synced_iso = datetime.now(timezone.utc).astimezone().strftime("%d-%m-%Y %I:%M:%S %p")
             snapshot = GoogleSheetSnapshot(
@@ -459,6 +499,7 @@ class GoogleSheetsReader:
                 from_local_cache=False,
                 error=None,
             )
+            snapshot.primary_sheet, snapshot.next_blank_row = compute_snapshot_next_row(snapshot)
             self._save_local_cache(snapshot)
             self._cache = snapshot
             return snapshot
@@ -478,8 +519,9 @@ class GoogleSheetsReader:
         self,
         record: dict[str, Any],
         target_sheet: str | None = None,
+        target_row: int | None = None,
     ) -> tuple[str, int]:
-        """Append a new quotation row to the active Google Sheet worksheet and refresh cache."""
+        """Append a new quotation row (or write to explicit target_row) in active worksheet and refresh cache."""
         if not self.is_configured():
             raise RuntimeError("Google Sheet credentials or URL are not configured.")
 
@@ -522,13 +564,28 @@ class GoogleSheetsReader:
         )
         max_col = max(col_map.values())
 
-        last_non_empty = header_row
-        for r_idx in range(len(values), header_row, -1):
-            row = values[r_idx - 1][:max_col]
-            if any(str(cell).strip() for cell in row):
-                last_non_empty = r_idx
-                break
-        insert_row = last_non_empty + 1
+        if target_row is not None:
+            if int(target_row) <= header_row:
+                raise ValueError(f"Row number must be at least {header_row + 1} (below header row).")
+            insert_row = int(target_row)
+        else:
+            # Ignore Date-only pre-filled rows & trailing blank rows just like build_indexed_record()
+            # so the new record is inserted strictly into the exact next quotation row.
+            core_col_indices = [
+                col_idx
+                for logical, col_idx in col_map.items()
+                if logical != "Date"
+            ]
+            last_non_empty = header_row
+            for r_idx in range(len(values), header_row, -1):
+                row = values[r_idx - 1]
+                if any(
+                    1 <= c_idx <= len(row) and not is_blank(row[c_idx - 1])
+                    for c_idx in core_col_indices
+                ):
+                    last_non_empty = r_idx
+                    break
+            insert_row = last_non_empty + 1
 
         mob_str = str(record.get("Mob. No.") or "").strip()
         mob_val: int | str = int(mob_str) if mob_str.isdigit() else mob_str
@@ -549,28 +606,18 @@ class GoogleSheetsReader:
             if 1 <= col_idx <= max_col:
                 row_values[col_idx - 1] = field_values.get(logical_col, "")
 
-        start_a1 = gspread.utils.rowcol_to_a1(header_row, 1)
-        end_a1 = gspread.utils.rowcol_to_a1(header_row, max_col)
         try:
-            if insert_row <= len(values):
-                row_start = gspread.utils.rowcol_to_a1(insert_row, 1)
-                row_end = gspread.utils.rowcol_to_a1(insert_row, max_col)
-                active_ws.update(
-                    range_name=f"{row_start}:{row_end}",
-                    values=[row_values],
-                    value_input_option="RAW",
-                )
-            else:
-                resp = active_ws.append_row(
-                    row_values,
-                    value_input_option="RAW",
-                    insert_data_option="INSERT_ROWS",
-                    table_range=f"{start_a1}:{end_a1}",
-                )
-                updated_range = str((resp or {}).get("updates", {}).get("updatedRange") or "")
-                m_row = re.search(r"![A-Z]+(\d+)(?::|$)", updated_range)
-                if m_row:
-                    insert_row = int(m_row.group(1))
+            current_row_count = int(getattr(active_ws, "row_count", 0) or 0)
+            if current_row_count and insert_row > current_row_count and hasattr(active_ws, "add_rows"):
+                active_ws.add_rows(insert_row - current_row_count + 20)
+
+            row_start = gspread.utils.rowcol_to_a1(insert_row, 1)
+            row_end = gspread.utils.rowcol_to_a1(insert_row, max_col)
+            active_ws.update(
+                range_name=f"{row_start}:{row_end}",
+                values=[row_values],
+                value_input_option="RAW",
+            )
         except Exception as exc:
             err_low = str(exc).lower()
             if "403" in err_low or "permission" in err_low or "insufficient" in err_low:

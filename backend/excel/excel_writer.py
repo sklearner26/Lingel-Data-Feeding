@@ -73,6 +73,7 @@ def append_record_safely(
     backup_dir: Path,
     target_sheet: str,
     record: dict[str, Any],
+    target_row: int | None = None,
 ) -> tuple[int, Path]:
     """Safely append one customer record to the active workbook.
 
@@ -110,18 +111,26 @@ def append_record_safely(
 
         header_row, col_map, _ = detected
         max_col = max(col_map.values())
-        insert_row = _find_append_row(ws, header_row, max_col)
+        if target_row is not None:
+            if int(target_row) <= header_row:
+                wb.close()
+                raise ValueError(f"Row number must be at least {header_row + 1} (below header row).")
+            insert_row = int(target_row)
+        else:
+            insert_row = _find_append_row(ws, header_row, max_col)
 
-        parsed_date = _parse_submission_date(record["Date"])
-        mobile_int = int(str(record["Mob. No."]).strip())
+        date_raw = str(record.get("Date") or "").strip()
+        parsed_date = _parse_submission_date(date_raw) if date_raw else None
+        mob_str = str(record.get("Mob. No.") or "").strip()
+        mob_val: int | str | None = int(mob_str) if mob_str.isdigit() else (mob_str or None)
 
         values_to_write: dict[str, Any] = {
-            "Salutation": record.get("Salutation") or None,
-            "Customer": str(record["Customer"]).strip(),
-            "Address": str(record["Address"]).strip(),
-            "Mob. No.": mobile_int,
+            "Salutation": (str(record.get("Salutation") or "").strip() or None),
+            "Customer": (str(record.get("Customer") or "").strip() or None),
+            "Address": (str(record.get("Address") or "").strip() or None),
+            "Mob. No.": mob_val,
             "E-mail": (str(record["E-mail"]).strip() or None) if record.get("E-mail") else None,
-            "Sales Person": str(record["Sales Person"]).strip(),
+            "Sales Person": (str(record.get("Sales Person") or "").strip() or None),
             "Offer No.": (str(record["Offer No."]).strip() or None) if record.get("Offer No.") else None,
             "Dealer": (str(record["Dealer"]).strip() or None) if record.get("Dealer") else None,
             "Remarks": (str(record["Remarks"]).strip() or None) if record.get("Remarks") else None,
@@ -132,7 +141,7 @@ def append_record_safely(
             cell = ws.cell(row=insert_row, column=col_idx)
             val = values_to_write.get(logical_col)
             cell.value = val
-            if logical_col == "Mob. No." and val is not None:
+            if logical_col == "Mob. No." and isinstance(val, int):
                 cell.number_format = "0"
             elif logical_col == "Date" and val is not None:
                 cell.number_format = "dd-mm-yyyy"
@@ -148,12 +157,18 @@ def append_record_safely(
             if target_sheet not in verify_wb.sheetnames:
                 raise IOError("Saved workbook failed validation: target worksheet missing.")
             vws = verify_wb[target_sheet]
-            written_customer = vws.cell(row=insert_row, column=col_map["Customer"]).value
-            written_mobile = vws.cell(row=insert_row, column=col_map["Mob. No."]).value
-            if str(written_customer or "").strip() != values_to_write["Customer"]:
-                raise IOError("Saved workbook failed validation: customer mismatch after save.")
-            if str(written_mobile or "").strip() != str(mobile_int):
-                raise IOError("Saved workbook failed validation: mobile mismatch after save.")
+            if "Offer No." in col_map and values_to_write["Offer No."]:
+                written_offer = vws.cell(row=insert_row, column=col_map["Offer No."]).value
+                if str(written_offer or "").strip() != str(values_to_write["Offer No."]):
+                    raise IOError("Saved workbook failed validation: Offer No. mismatch after save.")
+            if values_to_write["Customer"]:
+                written_customer = vws.cell(row=insert_row, column=col_map["Customer"]).value
+                if str(written_customer or "").strip() != values_to_write["Customer"]:
+                    raise IOError("Saved workbook failed validation: customer mismatch after save.")
+            if mob_val is not None:
+                written_mobile = vws.cell(row=insert_row, column=col_map["Mob. No."]).value
+                if str(written_mobile or "").strip() != str(mob_val):
+                    raise IOError("Saved workbook failed validation: mobile mismatch after save.")
         finally:
             verify_wb.close()
 
