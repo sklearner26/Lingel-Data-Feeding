@@ -634,14 +634,17 @@ class SubmissionService:
         order: str = "newest",
         page: int = 1,
         page_size: int = 50,
+        refresh_google_sheet: bool = False,
     ) -> dict[str, Any]:
         """Return paginated, searchable, per-column filterable view of all cached/loaded records."""
         excel_records = (
-            self.manager.get_workbook_data(use_cache=True).records
+            self.manager.get_workbook_data(use_cache=not refresh_google_sheet).records
             if self.manager.is_available()
             else []
         )
-        gs_snap = self._get_gsheet_snapshot(force_refresh=False)
+        gs_snap = self._get_gsheet_snapshot(force_refresh=refresh_google_sheet)
+        if refresh_google_sheet:
+            self.invalidate_record_index()
         gs_records = gs_snap.records if gs_snap and gs_snap.connected else []
         all_records = _combine_records(excel_records, gs_records)
 

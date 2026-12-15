@@ -524,14 +524,21 @@
       return;
     }
     if (gs.connected) {
-      gsheetStatus.className = "badge badge-ok";
-      const cacheTag = gs.from_local_cache ? " (Cached)" : "";
-      gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows${cacheTag}`;
-      const srcTag = gs.credential_source ? ` · Source: ${gs.credential_source}` : "";
-      gsheetStatus.title = `${gs.spreadsheet_title || "Connected"}${srcTag}`;
-      syncTimestampText.textContent = gs.synced_at_iso
-        ? `Google Sheet synced: ${gs.synced_at_iso}`
-        : "Google Sheet connected";
+      if (gs.error) {
+        gsheetStatus.className = "badge badge-warn";
+        gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows (Stale Cache)`;
+        gsheetStatus.title = `${gs.spreadsheet_title || "Connected"} · Refresh failed: ${gs.error}`;
+        syncTimestampText.textContent = `Refresh error (showing cached): ${gs.error}`;
+      } else {
+        gsheetStatus.className = "badge badge-ok";
+        const cacheTag = gs.from_local_cache ? " (Cached)" : "";
+        gsheetStatus.textContent = `Google Sheet: ${gs.total_records.toLocaleString()} rows${cacheTag}`;
+        const srcTag = gs.credential_source ? ` · Source: ${gs.credential_source}` : "";
+        gsheetStatus.title = `${gs.spreadsheet_title || "Connected"}${srcTag}`;
+        syncTimestampText.textContent = gs.synced_at_iso
+          ? `Google Sheet synced: ${gs.synced_at_iso}`
+          : "Google Sheet connected";
+      }
       if (gs.next_blank_row) {
         updateNextBlankRowUI(gs.next_blank_row, gs.primary_sheet || "");
       }
@@ -543,57 +550,91 @@
     }
   }
 
-  async function refreshStatus() {
-    try {
-      const res = await fetch("/api/status");
-      const data = await res.json();
-      state.workbookAvailable = Boolean(data.workbook_available);
+  
+  async function refreshStatus(forceGoogleRefresh = false) {
+      try {
+        const url = forceGoogleRefresh
+          ? "/api/status?refresh_google_sheet=true"
+          : "/api/status";
 
-      populateSelect(salutationSel, data.salutations || [], "-- Select --");
-      if (!salutationSel.value && (data.salutations || []).includes("Mr.")) {
-        salutationSel.value = "Mr.";
-      }
-      salesPersonCombo.setItems(data.sales_persons || []);
-      dealerCombo.setItems(data.dealers || []);
-      updateGoogleSheetPill(data.google_sheet);
-      updateNextBlankRowUI(data.next_blank_row, data.primary_sheet || "");
+        const res = await fetch(url, {
+          cache: "no-store"
+        });
 
-      const gCount = data.google_sheet?.connected ? data.google_sheet.total_records : 0;
-      const xCount = state.workbookAvailable ? data.total_scanned_records : 0;
-      allDataCountBadge.textContent = Math.max(gCount, xCount).toLocaleString();
-
-      if (state.workbookAvailable) {
-        connStatus.className = "badge badge-ok";
-        connStatus.textContent = "Excel Uploaded";
-        workbookMeta.textContent = `${data.workbook_name} (${data.total_records.toLocaleString()} rows in ${data.primary_sheet})`;
-        noWorkbookBanner.classList.add("hidden");
-        downloadExcelBtn.classList.remove("hidden");
-      } else {
-        connStatus.className = "badge badge-neutral";
-        connStatus.textContent = "No Excel Uploaded";
-        workbookMeta.textContent = data.google_sheet?.connected
-          ? "Auto-connected to Google Sheet"
-          : "Upload an .xlsx workbook or connect Google Sheet";
-        noWorkbookBanner.classList.remove("hidden");
-        if (data.google_sheet?.connected) {
-          noWorkbookBanner.className = "alert alert-info";
-          noWorkbookBannerTitle.textContent = "Google Sheet Connected:";
-          noWorkbookBannerMsg.innerHTML =
-            "Duplicate detection and saving are active directly on your connected Google Sheet's active worksheet (and cache auto-refreshes after save).";
-        } else {
-          noWorkbookBanner.className = "alert alert-warning";
-          noWorkbookBannerTitle.textContent = "No Active Data Source:";
-          noWorkbookBannerMsg.innerHTML =
-            "Click <strong>Connect / Update Sheet</strong> or <strong>Upload Excel</strong> to begin.";
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
         }
-        downloadExcelBtn.classList.add("hidden");
+
+        const data = await res.json();
+        state.workbookAvailable = Boolean(data.workbook_available);
+
+        populateSelect(salutationSel, data.salutations || [], "-- Select --");
+
+        if (!salutationSel.value && (data.salutations || []).includes("Mr.")) {
+          salutationSel.value = "Mr.";
+        }
+
+        salesPersonCombo.setItems(data.sales_persons || []);
+        dealerCombo.setItems(data.dealers || []);
+
+        updateGoogleSheetPill(data.google_sheet);
+        updateNextBlankRowUI(data.next_blank_row, data.primary_sheet || "");
+
+        const gCount = data.google_sheet?.connected
+          ? data.google_sheet.total_records
+          : 0;
+
+        const xCount = state.workbookAvailable
+          ? data.total_scanned_records
+          : 0;
+
+        allDataCountBadge.textContent = Math.max(gCount, xCount).toLocaleString();
+
+        if (state.workbookAvailable) {
+          connStatus.className = "badge badge-ok";
+          connStatus.textContent = "Excel Uploaded";
+
+          workbookMeta.textContent =
+            `${data.workbook_name} (${data.total_records.toLocaleString()} rows in ${data.primary_sheet})`;
+
+          noWorkbookBanner.classList.add("hidden");
+          downloadExcelBtn.classList.remove("hidden");
+
+        } else {
+          connStatus.className = "badge badge-neutral";
+          connStatus.textContent = "No Excel Uploaded";
+
+          workbookMeta.textContent = data.google_sheet?.connected
+            ? "Auto-connected to Google Sheet"
+            : "Upload an .xlsx workbook or connect Google Sheet";
+
+          noWorkbookBanner.classList.remove("hidden");
+
+          if (data.google_sheet?.connected) {
+            noWorkbookBanner.className = "alert alert-info";
+            noWorkbookBannerTitle.textContent = "Google Sheet Connected:";
+
+            noWorkbookBannerMsg.innerHTML =
+              "Duplicate detection and saving are active directly on your connected Google Sheet's active worksheet (and cache auto-refreshes after save).";
+
+          } else {
+            noWorkbookBanner.className = "alert alert-warning";
+            noWorkbookBannerTitle.textContent = "No Active Data Source:";
+
+            noWorkbookBannerMsg.innerHTML =
+              "Click <strong>Connect / Update Sheet</strong> or <strong>Upload Excel</strong> to begin.";
+          }
+
+          downloadExcelBtn.classList.add("hidden");
+        }
+
+      } catch (err) {
+        connStatus.className = "badge badge-danger";
+        connStatus.textContent = "Server Error";
+        workbookMeta.textContent = err.message;
       }
-    } catch (err) {
-      connStatus.className = "badge badge-danger";
-      connStatus.textContent = "Server Error";
-      workbookMeta.textContent = err.message;
     }
-  }
+
 
   function clearFieldErrors() {
     document.querySelectorAll(".field-error").forEach((el) => {
@@ -1053,14 +1094,15 @@
       if (res.ok && data.google_sheet) {
         updateGoogleSheetPill(data.google_sheet);
         allDataCountBadge.textContent = data.google_sheet.total_records.toLocaleString();
+        const refreshedOk = Boolean(data.google_sheet.connected && !data.google_sheet.error);
         showBanner(
-          data.google_sheet.connected ? "success" : "warning",
-          data.google_sheet.connected
-            ? `<strong>Google Sheet Connected &amp; Cached:</strong> Fetched ${data.google_sheet.total_records.toLocaleString()} records into local cache.`
-            : `<strong>Google Sheet Offline:</strong> ${escapeHtml(data.google_sheet.error || "Could not refresh.")}`
+          refreshedOk ? "success" : "warning",
+          refreshedOk
+            ? `<strong>Google Sheet Connected &amp; Refreshed:</strong> Fetched ${data.google_sheet.total_records.toLocaleString()} live records from ${escapeHtml(data.google_sheet.primary_sheet || "active sheet")}.`
+            : `<strong>Live Refresh Failed:</strong> ${escapeHtml(data.google_sheet.error || "Could not refresh from Google Sheets.")}`
         );
         if (!dataView.classList.contains("hidden")) {
-          loadRecordsTable(1);
+          loadRecordsTable(1, false);
         }
       }
     } catch (err) {
@@ -2177,9 +2219,9 @@
     }
   }
 
-  async function loadRecordsTable(page = 1) {
+  async function loadRecordsTable(page = 1, forceGoogleRefresh = false) {
     state.dataPage = page;
-    dataSummaryBar.textContent = "Loading records...";
+    dataSummaryBar.textContent = forceGoogleRefresh ? "Refreshing live Google Sheet records..." : "Loading records...";
     syncFilterActiveClasses();
     const params = new URLSearchParams({
       search: dataSearchInput.value.trim(),
@@ -2189,6 +2231,9 @@
       page: String(page),
       page_size: dataPageSize.value,
     });
+    if (forceGoogleRefresh) {
+      params.set("refresh_google_sheet", "true");
+    }
     for (const el of colFilterControls) {
       const key = el.getAttribute("data-col-filter");
       if (!key || key === "source" || key === "sheet") continue;
@@ -2196,7 +2241,7 @@
       if (val) params.set(key, val);
     }
     try {
-      const res = await fetch(`/api/records?${params.toString()}`);
+      const res = await fetch(`/api/records?${params.toString()}`, { cache: "no-store" });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.detail || `HTTP ${res.status}`);
@@ -2301,7 +2346,15 @@
   }
   dataOrderFilter.addEventListener("change", () => loadRecordsTable(1));
   dataPageSize.addEventListener("change", () => loadRecordsTable(1));
-  refreshDataViewBtn.addEventListener("click", () => loadRecordsTable(state.dataPage));
+  refreshDataViewBtn.addEventListener("click", async () => {
+    refreshDataViewBtn.disabled = true;
+    try {
+      await loadRecordsTable(state.dataPage, true);
+      await refreshStatus(false);
+    } finally {
+      refreshDataViewBtn.disabled = false;
+    }
+  });
   firstPageBtn.addEventListener("click", () => loadRecordsTable(1));
   prevPageBtn.addEventListener("click", () => loadRecordsTable(Math.max(1, state.dataPage - 1)));
   nextPageBtn.addEventListener("click", () => loadRecordsTable(Math.min(state.dataTotalPages, state.dataPage + 1)));
@@ -2309,5 +2362,5 @@
 
   // Init
   setTodayDate();
-  refreshStatus();
+  refreshStatus(true);
 })();

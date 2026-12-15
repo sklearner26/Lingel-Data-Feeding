@@ -573,4 +573,42 @@ def test_google_sheets_append_record_selects_active_worksheet_and_refreshes(tmp_
     assert row_num2 == 10
     assert ws_active.updated_ranges[-1] == "A10:J10"
     assert ws_active.rows[9][6] == "86150/1"
-    assert reader.fetch_snapshot(force_refresh=False).next_blank_row == 11
+    snap2 = reader.fetch_snapshot(force_refresh=False)
+    assert snap2.next_blank_row == 11
+    # Must ONLY read/cache 'Start From-67378- Offer No.' and completely ignore 'Sheet1'
+    assert [s["sheet_name"] for s in snap2.sheets_summary] == ["Start From-67378- Offer No."]
+    assert all(r["_raw_sheet_title"] == "Start From-67378- Offer No." for r in snap2.records)
+    assert not any(r["_display"]["Customer"] == "Old Buyer" for r in snap2.records)
+
+    # Delete row 10 in Google Sheet and verify live refresh endpoints drop deleted rows immediately
+    ws_active.rows[9] = [""] * 10
+    app = create_app(
+        manager=WorkbookManager(excel_path=tmp_path / "none.xlsx", data_dir=tmp_path / "wb_data"),
+        sheets_reader=reader,
+    )
+    client = TestClient(app)
+    recs_refreshed = client.get("/api/records?refresh_google_sheet=true").json()
+    assert recs_refreshed["sheets"] == ["Start From-67378- Offer No."]
+    assert all(item["record"]["Offer No."] != "86150/1" for item in recs_refreshed["items"])
+
+    status_refreshed = client.get("/api/status?refresh_google_sheet=true").json()
+    assert status_refreshed["next_blank_row"] == 7
+    assert status_refreshed["google_sheet"]["total_records"] == 4
+    chk_deleted = client.post("/api/check", json={
+        "customer": "Check Deleted",
+        "address": "Sector 20, Noida",
+        "mobile": "9911223344",
+        "sales_person": "Bir Singh",
+        "date": "15-12-2026",
+    }).json()
+    assert chk_deleted["duplicate_check"]["mobile_matches"] == []
+
+    # Refresh error surfaces ok=False + error instead of masking stale cache as success
+    class _BrokenClient:
+        def open_by_key(self, key: str):
+            raise RuntimeError("simulated network timeout")
+
+    monkeypatch.setattr(gspread, "authorize", lambda creds: _BrokenClient())
+    err_refresh = client.post("/api/sheets/refresh").json()
+    assert err_refresh["ok"] is False
+    assert "simulated network timeout" in (err_refresh["google_sheet"].get("error") or "")

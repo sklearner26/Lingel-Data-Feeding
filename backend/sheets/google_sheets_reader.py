@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from google.oauth2.service_account import Credentials
 from backend.config import (
     GOOGLE_SHEET_CACHE_TTL_SECONDS,
     GOOGLE_SHEET_URL,
+    GOOGLE_SHEET_WORKSHEET_NAME,
     GSHEET_CACHE_PATH,
     SAVED_GOOGLE_CREDENTIALS_PATH,
     SAVED_GOOGLE_SHEET_CONFIG_PATH,
@@ -221,6 +223,7 @@ class GoogleSheetsReader:
         saved_config_path: Path | None = None,
         cache_ttl_seconds: int = GOOGLE_SHEET_CACHE_TTL_SECONDS,
         allow_env: bool = True,
+        target_worksheet: str | None = None,
     ) -> None:
         self._explicit_sheet_url = (sheet_url or "").strip() if sheet_url is not None else ""
         self.default_sheet_url = (sheet_url if sheet_url is not None else GOOGLE_SHEET_URL).strip()
@@ -234,10 +237,26 @@ class GoogleSheetsReader:
         )
         self.cache_ttl_seconds = cache_ttl_seconds
         self.allow_env = allow_env
+        self.target_worksheet = (
+            target_worksheet.strip()
+            if target_worksheet is not None
+            else GOOGLE_SHEET_WORKSHEET_NAME
+        )
         self._cache: GoogleSheetSnapshot | None = None
+        self._io_lock = threading.RLock()
+
+    @staticmethod
+    def _norm_ws_name(name: str) -> str:
+        return " ".join(str(name or "").strip().lower().split())
+
+    def _matches_target_worksheet(self, ws_title: str) -> bool:
+        if not self.target_worksheet:
+            return True
+        return self._norm_ws_name(ws_title) == self._norm_ws_name(self.target_worksheet)
 
     def invalidate_cache(self) -> None:
-        self._cache = None
+        with self._io_lock:
+            self._cache = None
 
     @property
     def sheet_url(self) -> str:
@@ -377,7 +396,9 @@ class GoogleSheetsReader:
             "sheets_summary": snapshot.sheets_summary,
             "rows": compact_rows,
         }
-        tmp_path = self.cache_path.with_name(f".{self.cache_path.name}.{os.getpid()}.tmp")
+        tmp_path = self.cache_path.with_name(
+            f".{self.cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp_path, self.cache_path)
 
@@ -391,6 +412,8 @@ class GoogleSheetsReader:
             records: list[dict[str, Any]] = []
             for entry in payload.get("rows", []):
                 sheet_title = entry.get("sheet", "")
+                if not self._matches_target_worksheet(sheet_title):
+                    continue
                 row_num = int(entry.get("row", 0))
                 vals = entry.get("vals", [])
                 rec = build_indexed_record(
@@ -404,11 +427,21 @@ class GoogleSheetsReader:
                     rec["_raw_sheet_title"] = sheet_title
                     records.append(rec)
 
+            raw_summary = payload.get("sheets_summary", [])
+            filtered_summary = [
+                s for s in raw_summary
+                if self._matches_target_worksheet(str(s.get("sheet_name") or ""))
+            ]
+            # If disk cache has zero matching entries for the target worksheet (e.g. old Sheet1-only cache),
+            # do not serve stale unrelated data.
+            if self.target_worksheet and not filtered_summary and not records and payload.get("rows"):
+                return None
+
             snap = GoogleSheetSnapshot(
                 connected=True,
                 spreadsheet_title=payload.get("spreadsheet_title"),
                 spreadsheet_id=payload.get("spreadsheet_id", self.spreadsheet_id),
-                sheets_summary=payload.get("sheets_summary", []),
+                sheets_summary=filtered_summary,
                 records=records,
                 total_records=len(records),
                 fetched_at=time.monotonic(),
@@ -422,98 +455,105 @@ class GoogleSheetsReader:
             return None
 
     def fetch_snapshot(self, *, force_refresh: bool = False) -> GoogleSheetSnapshot:
-        """Return memory/disk cached or freshly fetched Google Sheet records."""
-        if not self.is_configured():
-            _, matched = build_service_account_from_individual_env() if self.allow_env else (None, [])
-            hint = (
-                f"Detected partial env keys ({', '.join(matched)}); ensure both client_email and private_key are set."
-                if matched
-                else "Google Sheet credentials not configured in environment variables yet."
-            )
-            return GoogleSheetSnapshot(
-                connected=False,
-                spreadsheet_id=self.spreadsheet_id,
-                error=hint,
-            )
+        """Return memory/disk cached or freshly fetched Google Sheet records (target worksheet only)."""
+        with self._io_lock:
+            if not self.is_configured():
+                _, matched = build_service_account_from_individual_env() if self.allow_env else (None, [])
+                hint = (
+                    f"Detected partial env keys ({', '.join(matched)}); ensure both client_email and private_key are set."
+                    if matched
+                    else "Google Sheet credentials not configured in environment variables yet."
+                )
+                return GoogleSheetSnapshot(
+                    connected=False,
+                    spreadsheet_id=self.spreadsheet_id,
+                    error=hint,
+                )
 
-        now = time.monotonic()
-        if (
-            not force_refresh
-            and self._cache is not None
-            and self._cache.connected
-            and (now - self._cache.fetched_at) < self.cache_ttl_seconds
-        ):
-            return self._cache
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._cache is not None
+                and self._cache.connected
+                and (now - self._cache.fetched_at) < self.cache_ttl_seconds
+            ):
+                return self._cache
 
-        if not force_refresh and self._cache is None:
-            disk_snap = self._load_local_cache()
-            if disk_snap is not None:
-                self._cache = disk_snap
-                return disk_snap
+            if not force_refresh and self._cache is None:
+                disk_snap = self._load_local_cache()
+                if disk_snap is not None:
+                    self._cache = disk_snap
+                    return disk_snap
 
-        try:
-            creds = self._build_credentials()
-            gc = gspread.authorize(creds)
-            sh = gc.open_by_key(self.spreadsheet_id)
+            try:
+                creds = self._build_credentials()
+                gc = gspread.authorize(creds)
+                sh = gc.open_by_key(self.spreadsheet_id)
 
-            all_records: list[dict[str, Any]] = []
-            sheets_summary: list[dict[str, Any]] = []
+                all_records: list[dict[str, Any]] = []
+                sheets_summary: list[dict[str, Any]] = []
 
-            for ws in sh.worksheets():
-                values = ws.get_all_values()
-                if not values:
-                    continue
-                detected = detect_header_from_rows(values[:10])
-                if not detected:
-                    continue
-                header_row, col_map, _ = detected
-                sheet_count = 0
-                for r_idx, row in enumerate(values[header_row:], header_row + 1):
-                    rec = build_indexed_record(
-                        f"Google Sheet · {ws.title}",
-                        r_idx,
-                        row,
-                        col_map,
-                        source_label="Google Sheet",
+                for ws in sh.worksheets():
+                    if not self._matches_target_worksheet(ws.title):
+                        continue
+                    values = ws.get_all_values()
+                    if not values:
+                        continue
+                    detected = detect_header_from_rows(values[:10])
+                    if not detected:
+                        continue
+                    header_row, col_map, _ = detected
+                    sheet_count = 0
+                    for r_idx, row in enumerate(values[header_row:], header_row + 1):
+                        rec = build_indexed_record(
+                            f"Google Sheet · {ws.title}",
+                            r_idx,
+                            row,
+                            col_map,
+                            source_label="Google Sheet",
+                        )
+                        if rec is not None:
+                            rec["_raw_sheet_title"] = ws.title
+                            all_records.append(rec)
+                            sheet_count += 1
+                    sheets_summary.append({
+                        "sheet_name": ws.title,
+                        "record_count": sheet_count,
+                        "header_row": header_row,
+                    })
+
+                if self.target_worksheet and not sheets_summary:
+                    raise ValueError(
+                        f"Worksheet '{self.target_worksheet}' was not found in the connected Google Sheet."
                     )
-                    if rec is not None:
-                        rec["_raw_sheet_title"] = ws.title
-                        all_records.append(rec)
-                        sheet_count += 1
-                sheets_summary.append({
-                    "sheet_name": ws.title,
-                    "record_count": sheet_count,
-                    "header_row": header_row,
-                })
 
-            synced_iso = datetime.now(timezone.utc).astimezone().strftime("%d-%m-%Y %I:%M:%S %p")
-            snapshot = GoogleSheetSnapshot(
-                connected=True,
-                spreadsheet_title=sh.title,
-                spreadsheet_id=self.spreadsheet_id,
-                sheets_summary=sheets_summary,
-                records=all_records,
-                total_records=len(all_records),
-                fetched_at=time.monotonic(),
-                synced_at_iso=synced_iso,
-                from_local_cache=False,
-                error=None,
-            )
-            snapshot.primary_sheet, snapshot.next_blank_row = compute_snapshot_next_row(snapshot)
-            self._save_local_cache(snapshot)
-            self._cache = snapshot
-            return snapshot
-        except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            disk_snap = self._cache or self._load_local_cache()
-            if disk_snap is not None:
-                disk_snap.error = err_msg
-                return disk_snap
-            return GoogleSheetSnapshot(
-                connected=False,
-                spreadsheet_id=self.spreadsheet_id,
-                error=err_msg,
-            )
+                synced_iso = datetime.now(timezone.utc).astimezone().strftime("%d-%m-%Y %I:%M:%S %p")
+                snapshot = GoogleSheetSnapshot(
+                    connected=True,
+                    spreadsheet_title=sh.title,
+                    spreadsheet_id=self.spreadsheet_id,
+                    sheets_summary=sheets_summary,
+                    records=all_records,
+                    total_records=len(all_records),
+                    fetched_at=time.monotonic(),
+                    synced_at_iso=synced_iso,
+                    from_local_cache=False,
+                    error=None,
+                )
+                snapshot.primary_sheet, snapshot.next_blank_row = compute_snapshot_next_row(snapshot)
+                self._save_local_cache(snapshot)
+                self._cache = snapshot
+                return snapshot
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                disk_snap = self._cache or self._load_local_cache()
+                if disk_snap is not None:
+                    return replace(disk_snap, error=err_msg)
+                return GoogleSheetSnapshot(
+                    connected=False,
+                    spreadsheet_id=self.spreadsheet_id,
+                    error=err_msg,
+                )
 
     def append_record(
         self,
@@ -522,112 +562,115 @@ class GoogleSheetsReader:
         target_row: int | None = None,
     ) -> tuple[str, int]:
         """Append a new quotation row (or write to explicit target_row) in active worksheet and refresh cache."""
-        if not self.is_configured():
-            raise RuntimeError("Google Sheet credentials or URL are not configured.")
+        with self._io_lock:
+            if not self.is_configured():
+                raise RuntimeError("Google Sheet credentials or URL are not configured.")
 
-        creds = self._build_credentials()
-        gc = gspread.authorize(creds)
-        sh = gc.open_by_key(self.spreadsheet_id)
+            creds = self._build_credentials()
+            gc = gspread.authorize(creds)
+            sh = gc.open_by_key(self.spreadsheet_id)
 
-        candidates: list[tuple[int, str, Any, int, dict[str, int], list[list[str]]]] = []
-        for ws in sh.worksheets():
-            if target_sheet and ws.title.strip().lower() != target_sheet.strip().lower():
-                continue
-            values = ws.get_all_values()
-            if not values:
-                continue
-            detected = detect_header_from_rows(values[:10])
-            if not detected:
-                continue
-            header_row, col_map, _ = detected
-            max_col = max(col_map.values())
-            non_empty_rows = 0
-            latest_date = ""
-            date_col = col_map.get("Date")
-            for row in values[header_row:]:
-                sliced = row[:max_col]
-                if any(str(cell).strip() for cell in sliced):
-                    non_empty_rows += 1
-                    if date_col and date_col - 1 < len(sliced):
-                        d_sort = _parse_date_sort_key(str(sliced[date_col - 1]).strip())
-                        if d_sort and d_sort >= latest_date:
-                            latest_date = d_sort
-            candidates.append((non_empty_rows, latest_date, ws, header_row, col_map, values))
+            desired_sheet = (target_sheet or self.target_worksheet or "").strip()
+            candidates: list[tuple[int, str, Any, int, dict[str, int], list[list[str]]]] = []
+            for ws in sh.worksheets():
+                if desired_sheet and self._norm_ws_name(ws.title) != self._norm_ws_name(desired_sheet):
+                    continue
+                values = ws.get_all_values()
+                if not values:
+                    continue
+                detected = detect_header_from_rows(values[:10])
+                if not detected:
+                    continue
+                header_row, col_map, _ = detected
+                max_col = max(col_map.values())
+                non_empty_rows = 0
+                latest_date = ""
+                date_col = col_map.get("Date")
+                for row in values[header_row:]:
+                    sliced = row[:max_col]
+                    if any(str(cell).strip() for cell in sliced):
+                        non_empty_rows += 1
+                        if date_col and date_col - 1 < len(sliced):
+                            d_sort = _parse_date_sort_key(str(sliced[date_col - 1]).strip())
+                            if d_sort and d_sort >= latest_date:
+                                latest_date = d_sort
+                candidates.append((non_empty_rows, latest_date, ws, header_row, col_map, values))
 
-        if not candidates:
-            raise ValueError("No active quotation worksheet found in connected Google Sheet.")
+            if not candidates:
+                msg_sheet = desired_sheet or "target quotation worksheet"
+                raise ValueError(f"Worksheet '{msg_sheet}' not found in connected Google Sheet.")
 
-        # Select active worksheet with most quotation records (e.g. 'Start From-67378- Offer No.')
-        _, _, active_ws, header_row, col_map, values = max(
-            candidates,
-            key=lambda item: (item[0], item[1]),
-        )
-        max_col = max(col_map.values())
-
-        if target_row is not None:
-            if int(target_row) <= header_row:
-                raise ValueError(f"Row number must be at least {header_row + 1} (below header row).")
-            insert_row = int(target_row)
-        else:
-            # Ignore Date-only pre-filled rows & trailing blank rows just like build_indexed_record()
-            # so the new record is inserted strictly into the exact next quotation row.
-            core_col_indices = [
-                col_idx
-                for logical, col_idx in col_map.items()
-                if logical != "Date"
-            ]
-            last_non_empty = header_row
-            for r_idx in range(len(values), header_row, -1):
-                row = values[r_idx - 1]
-                if any(
-                    1 <= c_idx <= len(row) and not is_blank(row[c_idx - 1])
-                    for c_idx in core_col_indices
-                ):
-                    last_non_empty = r_idx
-                    break
-            insert_row = last_non_empty + 1
-
-        mob_str = str(record.get("Mob. No.") or "").strip()
-        mob_val: int | str = int(mob_str) if mob_str.isdigit() else mob_str
-        row_values: list[Any] = [""] * max_col
-        field_values: dict[str, Any] = {
-            "Salutation": str(record.get("Salutation") or "").strip(),
-            "Customer": str(record["Customer"]).strip(),
-            "Address": str(record["Address"]).strip(),
-            "Mob. No.": mob_val,
-            "E-mail": str(record.get("E-mail") or "").strip(),
-            "Sales Person": str(record["Sales Person"]).strip(),
-            "Offer No.": str(record["Offer No."]).strip(),
-            "Dealer": str(record.get("Dealer") or "").strip(),
-            "Remarks": str(record.get("Remarks") or "").strip(),
-            "Date": str(record["Date"]).strip(),
-        }
-        for logical_col, col_idx in col_map.items():
-            if 1 <= col_idx <= max_col:
-                row_values[col_idx - 1] = field_values.get(logical_col, "")
-
-        try:
-            current_row_count = int(getattr(active_ws, "row_count", 0) or 0)
-            if current_row_count and insert_row > current_row_count and hasattr(active_ws, "add_rows"):
-                active_ws.add_rows(insert_row - current_row_count + 20)
-
-            row_start = gspread.utils.rowcol_to_a1(insert_row, 1)
-            row_end = gspread.utils.rowcol_to_a1(insert_row, max_col)
-            active_ws.update(
-                range_name=f"{row_start}:{row_end}",
-                values=[row_values],
-                value_input_option="RAW",
+            # Select active worksheet (target_worksheet or highest record_count)
+            _, _, active_ws, header_row, col_map, values = max(
+                candidates,
+                key=lambda item: (item[0], item[1]),
             )
-        except Exception as exc:
-            err_low = str(exc).lower()
-            if "403" in err_low or "permission" in err_low or "insufficient" in err_low:
-                sa_email = self._service_account_email()
-                hint = f" ({sa_email})" if sa_email else ""
-                raise PermissionError(
-                    f"Permission denied writing to Google Sheet. Grant 'Editor' access to service account{hint}."
-                ) from exc
-            raise
+            max_col = max(col_map.values())
 
-        self.invalidate_cache()
-        self.fetch_snapshot(force_refresh=True)
-        return active_ws.title, insert_row
+            if target_row is not None:
+                if int(target_row) <= header_row:
+                    raise ValueError(f"Row number must be at least {header_row + 1} (below header row).")
+                insert_row = int(target_row)
+            else:
+                # Ignore Date-only pre-filled rows & trailing blank rows just like build_indexed_record()
+                # so the new record is inserted strictly into the exact next quotation row.
+                core_col_indices = [
+                    col_idx
+                    for logical, col_idx in col_map.items()
+                    if logical != "Date"
+                ]
+                last_non_empty = header_row
+                for r_idx in range(len(values), header_row, -1):
+                    row = values[r_idx - 1]
+                    if any(
+                        1 <= c_idx <= len(row) and not is_blank(row[c_idx - 1])
+                        for c_idx in core_col_indices
+                    ):
+                        last_non_empty = r_idx
+                        break
+                insert_row = last_non_empty + 1
+
+            mob_str = str(record.get("Mob. No.") or "").strip()
+            mob_val: int | str = int(mob_str) if mob_str.isdigit() else mob_str
+            row_values: list[Any] = [""] * max_col
+            field_values: dict[str, Any] = {
+                "Salutation": str(record.get("Salutation") or "").strip(),
+                "Customer": str(record["Customer"]).strip(),
+                "Address": str(record["Address"]).strip(),
+                "Mob. No.": mob_val,
+                "E-mail": str(record.get("E-mail") or "").strip(),
+                "Sales Person": str(record["Sales Person"]).strip(),
+                "Offer No.": str(record["Offer No."]).strip(),
+                "Dealer": str(record.get("Dealer") or "").strip(),
+                "Remarks": str(record.get("Remarks") or "").strip(),
+                "Date": str(record["Date"]).strip(),
+            }
+            for logical_col, col_idx in col_map.items():
+                if 1 <= col_idx <= max_col:
+                    row_values[col_idx - 1] = field_values.get(logical_col, "")
+
+            try:
+                current_row_count = int(getattr(active_ws, "row_count", 0) or 0)
+                if current_row_count and insert_row > current_row_count and hasattr(active_ws, "add_rows"):
+                    active_ws.add_rows(insert_row - current_row_count + 20)
+
+                row_start = gspread.utils.rowcol_to_a1(insert_row, 1)
+                row_end = gspread.utils.rowcol_to_a1(insert_row, max_col)
+                active_ws.update(
+                    range_name=f"{row_start}:{row_end}",
+                    values=[row_values],
+                    value_input_option="RAW",
+                )
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if "403" in err_low or "permission" in err_low or "insufficient" in err_low:
+                    sa_email = self._service_account_email()
+                    hint = f" ({sa_email})" if sa_email else ""
+                    raise PermissionError(
+                        f"Permission denied writing to Google Sheet. Grant 'Editor' access to service account{hint}."
+                    ) from exc
+                raise
+
+            self.invalidate_cache()
+            self.fetch_snapshot(force_refresh=True)
+            return active_ws.title, insert_row

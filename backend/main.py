@@ -165,8 +165,12 @@ def create_app(
         }
 
     @app.get("/api/status")
-    async def api_status():
-        gs_info = _gsheet_status(force_refresh=False)
+    async def api_status(
+        refresh_google_sheet: bool = Query(False),
+    ):
+        gs_info = _gsheet_status(force_refresh=refresh_google_sheet)
+        if refresh_google_sheet:
+            submission_service.invalidate_record_index()
         if not wb_manager.is_available():
             custom = wb_manager.load_custom_entities()
             sales_set = {sp for sp in CANONICAL_SALES_PERSONS if sp and not is_dealer_name(sp)}
@@ -236,7 +240,12 @@ def create_app(
                 "google_sheet": gs_info,
             }
         gs_info = _gsheet_status(force_refresh=True)
-        return {"ok": gs_info["connected"], "needs_credentials": False, "google_sheet": gs_info}
+        submission_service.invalidate_record_index()
+        return {
+            "ok": bool(gs_info["connected"] and not gs_info.get("error")),
+            "needs_credentials": False,
+            "google_sheet": gs_info,
+        }
 
     @app.post("/api/sheets/connect")
     async def connect_google_sheet(
@@ -270,6 +279,7 @@ def create_app(
         snap = target_reader.fetch_snapshot(force_refresh=True)
         if gs_reader is None:
             submission_service.sheets_reader = target_reader
+        submission_service.invalidate_record_index()
         active_sheet, next_blank_row = compute_snapshot_next_row(snap)
         return {
             "ok": snap.connected,
@@ -307,6 +317,7 @@ def create_app(
         order: str = Query("newest"),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
+        refresh_google_sheet: bool = Query(False),
     ):
         return submission_service.list_records(
             search=search,
@@ -326,6 +337,7 @@ def create_app(
             order=order,
             page=page,
             page_size=page_size,
+            refresh_google_sheet=refresh_google_sheet,
         )
 
     @app.post("/api/upload/inspect")

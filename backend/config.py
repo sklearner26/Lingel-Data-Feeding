@@ -49,6 +49,10 @@ DEFAULT_GOOGLE_SHEET_URL: str = (
 )
 
 GOOGLE_SHEET_URL: str = os.getenv("GOOGLE_SHEET_URL", DEFAULT_GOOGLE_SHEET_URL).strip()
+GOOGLE_SHEET_WORKSHEET_NAME: str = os.getenv(
+    "GOOGLE_SHEET_WORKSHEET_NAME",
+    "Start From-67378- Offer No.",
+).strip()
 GOOGLE_SHEET_CACHE_TTL_SECONDS: int = int(os.getenv("GOOGLE_SHEET_CACHE_TTL_SECONDS", "300"))
 
 # Expected column order / logical keys
