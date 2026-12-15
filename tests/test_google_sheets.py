@@ -21,12 +21,68 @@ class _StubSheetsReader(GoogleSheetsReader):
     def __init__(self, snapshot: GoogleSheetSnapshot) -> None:
         super().__init__(sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit", cache_ttl_seconds=60)
         self._stub_snapshot = snapshot
+        self.appended_rows: list[tuple[str, int, dict]] = []
 
     def is_configured(self) -> bool:
         return True
 
     def fetch_snapshot(self, *, force_refresh: bool = False) -> GoogleSheetSnapshot:
         return self._stub_snapshot
+
+    def append_record(
+        self,
+        record: dict,
+        target_sheet: str | None = None,
+    ) -> tuple[str, int]:
+        # Pick active worksheet matching fetch_snapshot summary (highest record_count)
+        summary = self._stub_snapshot.sheets_summary or [{"sheet_name": "Start From-67378- Offer No.", "record_count": 0}]
+        active_sheet = target_sheet or max(summary, key=lambda s: int(s.get("record_count", 0)))["sheet_name"]
+        existing_rows = [
+            r["_row_number"]
+            for r in self._stub_snapshot.records
+            if (r.get("_raw_sheet_title") or "") == active_sheet
+        ]
+        next_row = (max(existing_rows) + 1) if existing_rows else 2
+        col_map = {
+            "Salutation": 1,
+            "Customer": 2,
+            "Address": 3,
+            "Mob. No.": 4,
+            "E-mail": 5,
+            "Sales Person": 6,
+            "Offer No.": 7,
+            "Dealer": 8,
+            "Remarks": 9,
+            "Date": 10,
+        }
+        new_rec = build_indexed_record(
+            f"Google Sheet · {active_sheet}",
+            next_row,
+            [
+                record.get("Salutation", ""),
+                record["Customer"],
+                record["Address"],
+                record["Mob. No."],
+                record.get("E-mail", ""),
+                record["Sales Person"],
+                record["Offer No."],
+                record.get("Dealer", ""),
+                record.get("Remarks", ""),
+                record["Date"],
+            ],
+            col_map,
+            source_label="Google Sheet",
+        )
+        assert new_rec is not None
+        new_rec["_raw_sheet_title"] = active_sheet
+        self._stub_snapshot.records.append(new_rec)
+        self._stub_snapshot.total_records = len(self._stub_snapshot.records)
+        self._stub_snapshot.fetched_at += 1.0
+        for s in self._stub_snapshot.sheets_summary:
+            if s["sheet_name"] == active_sheet:
+                s["record_count"] = int(s.get("record_count", 0)) + 1
+        self.appended_rows.append((active_sheet, next_row, dict(record)))
+        return active_sheet, next_row
 
 
 def _make_gs_record(row_num: int, customer: str, address: str, mobile: str, sp: str, sheet_title: str = "Start From-67378- Offer No."):
@@ -107,17 +163,52 @@ def test_google_sheet_only_check_and_excel_save_requirement(tmp_path: Path):
     assert chk["duplicate_check"]["address_matches"][0]["record"]["Mob. No."] == "9810115163"
     assert chk["duplicate_check"]["address_matches"][0]["record"]["Customer"] == "CA Tarun Gupta"
 
-    # Submit requires an active Excel workbook to append to
-    sub = client.post("/api/submit", json={
+    # Submit without Offer No. MUST be denied even when Google Sheet is connected
+    sub_missing_offer = client.post("/api/submit", json={
         "salutation": "Mr.",
         "customer": "Fresh Buyer",
         "address": "Plot 9, Sector 18, Noida",
         "mobile": "9988776655",
         "sales_person": "Bir Singh",
+        "offer_no": "",
         "date": "07-12-2026",
     }).json()
-    assert sub["ok"] is False
-    assert sub["status"] == "workbook_unavailable"
+    assert sub_missing_offer["ok"] is False
+    assert sub_missing_offer["status"] == "validation_error"
+    assert "offer_no" in sub_missing_offer["field_errors"]
+    assert stub.appended_rows == []
+
+    # Submit WITH Offer No. adds new row directly to connected Google Sheet active worksheet and refreshes
+    sub_ok = client.post("/api/submit", json={
+        "salutation": "Mr.",
+        "customer": "Fresh Buyer",
+        "address": "Plot 9, Sector 18, Noida, Uttar Pradesh 201301",
+        "mobile": "9988776655",
+        "sales_person": "Bir Singh",
+        "offer_no": "84509/1",
+        "date": "07-12-2026",
+    }).json()
+    assert sub_ok["ok"] is True
+    assert sub_ok["status"] == "inserted"
+    assert sub_ok["storage"] == "google_sheet"
+    assert sub_ok["target_sheet"] == "Start From-67378- Offer No."
+    assert sub_ok["inserted_row"] == 18706
+    assert sub_ok["record"]["Offer No."] == "84509/1"
+    assert sub_ok["total_records"] == 2
+    assert len(stub.appended_rows) == 1
+
+    # Immediate re-check/resubmit sees newly refreshed Google Sheet row as duplicate
+    dup_recheck = client.post("/api/submit", json={
+        "salutation": "Mr.",
+        "customer": "Fresh Buyer Duplicate",
+        "address": "Plot 9, Sector 18, Noida, Uttar Pradesh 201301",
+        "mobile": "9988776655",
+        "sales_person": "Bir Singh",
+        "offer_no": "84509/2",
+        "date": "07-12-2026",
+    }).json()
+    assert dup_recheck["ok"] is False
+    assert dup_recheck["status"] == "high_priority_duplicate"
 
 
 def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
@@ -160,12 +251,13 @@ def test_combined_excel_and_google_sheet_dedup_and_refresh(tmp_path: Path):
     }).json()
     assert len(chk_hist["duplicate_check"]["address_matches"]) == 1
 
-    # Newer Google Sheet-only record blocks submit to Excel by address
+    # Newer Google Sheet-only record blocks submit by address
     sub_blocked = client.post("/api/submit", json={
         "customer": "Different Customer",
         "address": "959, Sec-17, Faridabad",
         "mobile": "9999999992",
         "sales_person": "Bir Singh",
+        "offer_no": "85999/1",
         "date": "07-12-2026",
     }).json()
     assert sub_blocked["ok"] is False
@@ -326,3 +418,79 @@ def test_individual_render_env_vars_assembly_and_key_normalization(tmp_path: Pat
     assert reader.is_configured() is True
     assert reader.spreadsheet_id == "1e2WZS5aYr4DdkyXcURg2P3uNGPoBdIGs_qh8RHIRwMk"
     assert reader.credential_source().startswith("env:individual(")
+
+
+def test_google_sheets_append_record_selects_active_worksheet_and_refreshes(tmp_path: Path, monkeypatch):
+    import json
+    import gspread
+
+    class _FakeWorksheet:
+        def __init__(self, title: str, rows: list[list[str]]) -> None:
+            self.title = title
+            self.rows = rows
+
+        def get_all_values(self):
+            return list(self.rows)
+
+        def append_row(self, values, value_input_option="RAW", insert_data_option=None, table_range=None):
+            self.rows.append([str(v) if isinstance(v, int) else v for v in values])
+            return {"updates": {"updatedRange": f"'{self.title}'!A{len(self.rows)}:J{len(self.rows)}"}}
+
+    ws_old = _FakeWorksheet(
+        "Sheet1",
+        [
+            ["", "Customer", "Address", "Mob. No.", "E-mail", "Sales Person", "Offer No.", "Dealer", "Remarks", "Date"],
+            ["Mr.", "Old Buyer", "Sector 1, Noida", "9811000001", "", "Sukhdev", "1001/1", "", "", "01-01-2023"],
+        ],
+    )
+    ws_active = _FakeWorksheet(
+        "Start From-67378- Offer No.",
+        [
+            ["", "Customer", "Address", "Mob. No.", "E-mail", "Sales Person", "Offer No.", "Dealer", "Remarks", "Date"],
+            ["Mr.", "Buyer 1", "Sector 10, Noida", "9811000002", "", "Bir Singh", "67380/1", "", "", "01-12-2026"],
+            ["Ms.", "Buyer 2", "Sector 15, Noida", "9811000003", "", "Bir Singh", "67381/1", "", "", "05-12-2026"],
+        ],
+    )
+
+    class _FakeSpreadsheet:
+        title = "Quotation Details-latest"
+
+        def worksheets(self):
+            return [ws_old, ws_active]
+
+    class _FakeClient:
+        def open_by_key(self, key: str):
+            assert key == "abc123"
+            return _FakeSpreadsheet()
+
+    monkeypatch.setattr(GoogleSheetsReader, "_build_credentials", lambda self: object())
+    monkeypatch.setattr(gspread, "authorize", lambda creds: _FakeClient())
+
+    creds_json = json.dumps({"type": "service_account", "client_email": "svc@example.com", "private_key": "k"})
+    reader = GoogleSheetsReader(
+        sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit",
+        credentials_json=creds_json,
+        cache_path=tmp_path / "gsheet_cache.json",
+        allow_env=False,
+    )
+
+    target_sheet, row_num = reader.append_record({
+        "Salutation": "Mr.",
+        "Customer": "New Sheet Buyer",
+        "Address": "Plot 12, Sector 40, Noida",
+        "Mob. No.": "9876543210",
+        "E-mail": "new@example.com",
+        "Sales Person": "Bir Singh",
+        "Offer No.": "84510/1",
+        "Dealer": "",
+        "Remarks": "Direct save",
+        "Date": "15-12-2026",
+    })
+
+    assert target_sheet == "Start From-67378- Offer No."
+    assert row_num == 4
+    assert ws_active.rows[-1][1] == "New Sheet Buyer"
+    assert ws_active.rows[-1][6] == "84510/1"
+    snap = reader.fetch_snapshot(force_refresh=False)
+    assert snap.total_records == 4
+    assert any(r["_display"]["Offer No."] == "84510/1" for r in snap.records)

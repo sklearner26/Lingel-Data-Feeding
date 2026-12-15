@@ -64,6 +64,8 @@ def _validate_fields(
     payload: dict[str, Any],
     allowed_sales_persons: list[str],
     allowed_dealers: list[str],
+    *,
+    require_offer_no: bool = False,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, Any]]:
     """Validate incoming form payload and return (field_errors, cleaned_data, address_validation)."""
     errors: dict[str, str] = {}
@@ -74,6 +76,7 @@ def _validate_fields(
     mobile_raw = str(payload.get("mobile") or "").strip()
     email = str(payload.get("email") or "").strip()
     sales_person_raw = " ".join(str(payload.get("sales_person") or "").strip().split())
+    offer_no = " ".join(str(payload.get("offer_no") or "").strip().split())
     dealer_raw = " ".join(str(payload.get("dealer") or "").strip().split())
     remarks = " ".join(str(payload.get("remarks") or "").strip().split())
     date_raw = str(payload.get("date") or "").strip()
@@ -124,6 +127,9 @@ def _validate_fields(
                 "Dealer must be selected from the approved dropdown (use '+ Add New' first if new)."
             )
 
+    if require_offer_no and not offer_no:
+        errors["offer_no"] = "Offer No. is required before saving."
+
     # Date validation (DD-MM-YYYY or YYYY-MM-DD)
     formatted_date = ""
     if not date_raw:
@@ -148,7 +154,7 @@ def _validate_fields(
         "Mob. No.": mob_val.normalized if mob_val.valid else mobile_raw,
         "E-mail": email,
         "Sales Person": sales_person,
-        "Offer No.": "",  # Always blank for new submissions
+        "Offer No.": offer_no,
         "Dealer": dealer,
         "Remarks": remarks,
         "Date": formatted_date,
@@ -303,8 +309,9 @@ class SubmissionService:
         )
 
         can_insert = (
-            excel_available
+            (gsheet_connected or excel_available)
             and len(field_errors) == 0
+            and bool(cleaned["Offer No."])
             and not dup_result.blocked
             and not dup_result.requires_manual_review
         )
@@ -324,41 +331,70 @@ class SubmissionService:
         }
 
     def submit_record(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Acquire lock, re-read latest Excel + Google Sheet records, re-run duplicate detection, and append safely."""
-        if not self.manager.is_available():
+        """Acquire lock, validate (including mandatory Offer No.), re-check duplicates, and append row."""
+        gsheet_configured = bool(self.sheets_reader is not None and self.sheets_reader.is_configured())
+        excel_available = self.manager.is_available()
+
+        if not gsheet_configured and not excel_available:
             return {
                 "ok": False,
                 "status": "workbook_unavailable",
-                "message": "No active Excel workbook is loaded. Please upload an Excel workbook to save new records.",
+                "message": "No connected Google Sheet or active Excel workbook is found. Connect Google Sheet first.",
                 "field_errors": {},
             }
 
         confirm_manual_review = bool(payload.get("confirm_manual_review", False))
 
         with self.manager.get_lock():
-            # Step 11: Re-read latest Excel records from disk inside lock; reuse cached Google Sheets snapshot
-            wb_data = self.manager.get_workbook_data(use_cache=False)
+            if excel_available:
+                wb_data = self.manager.get_workbook_data(use_cache=False)
+                sales_persons = wb_data.sales_persons
+                dealers = wb_data.dealers
+                excel_records = wb_data.records
+                excel_sig = (wb_data.mtime_ns, wb_data.size_bytes)
+            else:
+                sales_persons, dealers = self._fallback_dropdown_lists()
+                excel_records = []
+                excel_sig = (0, 0)
+
             gsheet_snap = self._get_gsheet_snapshot(force_refresh=False)
+            if gsheet_configured and (gsheet_snap is None or not gsheet_snap.connected):
+                err = gsheet_snap.error if gsheet_snap and gsheet_snap.error else "Unable to reach connected Google Sheet."
+                return {
+                    "ok": False,
+                    "status": "file_write_failure",
+                    "message": f"Connected Google Sheet is unavailable: {err}",
+                    "field_errors": {},
+                }
+
             all_records, record_index = self._get_indexed_records(
-                excel_records=wb_data.records,
-                excel_sig=(wb_data.mtime_ns, wb_data.size_bytes),
+                excel_records=excel_records,
+                excel_sig=excel_sig,
                 gsheet_snap=gsheet_snap,
             )
 
             field_errors, cleaned, addr_validation = _validate_fields(
-                payload, wb_data.sales_persons, wb_data.dealers
+                payload,
+                sales_persons,
+                dealers,
+                require_offer_no=True,
             )
 
             if field_errors:
+                msg = (
+                    field_errors["offer_no"]
+                    if len(field_errors) == 1 and "offer_no" in field_errors
+                    else "Please fix the highlighted validation errors (Offer No. is required before saving)."
+                )
                 return {
                     "ok": False,
                     "status": "validation_error",
-                    "message": "Please fix the highlighted validation errors.",
+                    "message": msg,
                     "field_errors": field_errors,
                     "address_validation": addr_validation,
                 }
 
-            # Step 12: Re-run duplicate detection against freshest disk + Google Sheet state
+            # Re-run duplicate detection against freshest Google Sheet + Excel state
             dup_result = run_duplicate_detection(
                 customer=cleaned["Customer"],
                 address=cleaned["Address"],
@@ -389,7 +425,49 @@ class SubmissionService:
                     "duplicate_check": _serialize_duplicate_result(dup_result),
                 }
 
-            # Step 13-14: Append safely, invalidate/refresh cache & index, and verify
+            # Primary target: connected Google Sheet (active quotation worksheet), refreshed immediately
+            if gsheet_configured and self.sheets_reader is not None:
+                try:
+                    target_sheet, inserted_row = self.sheets_reader.append_record(cleaned)
+                    self.invalidate_record_index()
+                    refreshed_snap = self.sheets_reader.fetch_snapshot(force_refresh=False)
+                    verified_location = self._save_verified_location(
+                        payload=payload,
+                        cleaned=cleaned,
+                        target_sheet=target_sheet,
+                        inserted_row=inserted_row,
+                    )
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "status": "file_write_failure",
+                        "message": f"Failed to write record to connected Google Sheet: {exc}",
+                        "field_errors": {},
+                    }
+
+                total_gs = refreshed_snap.total_records if refreshed_snap else 0
+                return {
+                    "ok": True,
+                    "status": "inserted",
+                    "storage": "google_sheet",
+                    "message": (
+                        f"Record successfully added to connected Google Sheet '{target_sheet}' "
+                        f"at row {inserted_row} and refreshed."
+                    ),
+                    "inserted_row": inserted_row,
+                    "target_sheet": target_sheet,
+                    "backup_created": None,
+                    "total_records": total_gs,
+                    "total_scanned_records": total_gs,
+                    "google_sheet_connected": True,
+                    "synced_at_iso": refreshed_snap.synced_at_iso if refreshed_snap else None,
+                    "record": cleaned,
+                    "verified_location": verified_location,
+                    "address_validation": addr_validation,
+                    "duplicate_check": _serialize_duplicate_result(dup_result),
+                }
+
+            # Fallback only when Google Sheet is not configured (e.g., standalone local Excel workbook tests)
             try:
                 inserted_row, backup_path = append_record_safely(
                     active_path=self.manager.active_path,
@@ -416,6 +494,7 @@ class SubmissionService:
             return {
                 "ok": True,
                 "status": "inserted",
+                "storage": "excel",
                 "message": (
                     f"Record successfully added to '{wb_data.primary_sheet}' at Excel row {inserted_row}."
                 ),

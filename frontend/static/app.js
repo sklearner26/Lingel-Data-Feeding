@@ -72,6 +72,7 @@
   const salesPersonHidden = document.getElementById("salesPerson");
   const dealerHidden = document.getElementById("dealer");
   const remarksInput = document.getElementById("remarks");
+  const offerNoInput = document.getElementById("offerNo");
   const datePicker = document.getElementById("datePicker");
   const dateDisplayBadge = document.getElementById("dateDisplayBadge");
 
@@ -550,9 +551,9 @@
         noWorkbookBanner.classList.remove("hidden");
         if (data.google_sheet?.connected) {
           noWorkbookBanner.className = "alert alert-info";
-          noWorkbookBannerTitle.textContent = "Google Sheet Auto-Connected:";
+          noWorkbookBannerTitle.textContent = "Google Sheet Connected:";
           noWorkbookBannerMsg.innerHTML =
-            "Duplicate detection is active using your synced Google Sheet cache. Click <strong>Upload Excel</strong> if you also want to save &amp; export new rows into an <code>.xlsx</code> file.";
+            "Duplicate detection and saving are active directly on your connected Google Sheet's active worksheet (and cache auto-refreshes after save).";
         } else {
           noWorkbookBanner.className = "alert alert-warning";
           noWorkbookBannerTitle.textContent = "No Active Data Source:";
@@ -600,6 +601,7 @@
       mobile: mobileInput.value,
       email: emailInput.value,
       sales_person: salesPersonCombo.getValue() || salesPersonCombo.getTypedText(),
+      offer_no: offerNoInput ? offerNoInput.value : "",
       dealer: dealerCombo.getValue() || dealerCombo.getTypedText(),
       remarks: remarksInput.value,
       date: isoToDDMMYYYY(datePicker.value),
@@ -862,6 +864,14 @@
   async function submitRecord(confirmReview = false) {
     clearFieldErrors();
     hideBanner();
+    const offerVal = (offerNoInput?.value || "").trim();
+    if (!offerVal) {
+      showFieldErrors({ offer_no: "Offer No. is required before saving." });
+      showBanner("danger", "<strong>Offer No. Required:</strong> Saving denied — please enter Offer No. before saving.");
+      offerNoInput?.focus();
+      return;
+    }
+
     submitBtn.disabled = true;
     confirmSubmitBtn.disabled = true;
     try {
@@ -880,18 +890,27 @@
         const locNote = data.verified_location
           ? ` | Location saved (${data.verified_location.latitude}, ${data.verified_location.longitude})`
           : "";
+        const storageNote =
+          data.storage === "google_sheet"
+            ? ` (Sheet: <code>${escapeHtml(data.target_sheet)}</code> | Row #${data.inserted_row}${escapeHtml(locNote)})`
+            : data.backup_created
+              ? ` (Backup: <code>${escapeHtml(data.backup_created)}</code>${escapeHtml(locNote)})`
+              : escapeHtml(locNote);
         showBanner(
           "success",
-          `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)} (Backup: <code>${escapeHtml(data.backup_created)}</code>${escapeHtml(locNote)})`
+          `<strong>Record Successfully Added:</strong> ${escapeHtml(data.message)}${storageNote}`
         );
         await refreshStatus();
       } else if (data.status === "workbook_unavailable") {
         showBanner("warning", `<strong>Workbook Unavailable:</strong> ${escapeHtml(data.message)}`);
       } else if (data.status === "file_write_failure") {
-        showBanner("danger", `<strong>File Write Failure:</strong> ${escapeHtml(data.message)}`);
+        showBanner("danger", `<strong>Sheet Save Failed:</strong> ${escapeHtml(data.message)}`);
       } else if (data.status === "ownership_conflict" || data.status === "possible_duplicate") {
         showBanner("warning", `<strong>Review Required:</strong> ${escapeHtml(data.message)}`);
       } else {
+        if (data.field_errors?.offer_no) {
+          offerNoInput?.focus();
+        }
         showBanner("danger", `<strong>Submission Blocked:</strong> ${escapeHtml(data.message || "Check validation errors.")}`);
       }
     } catch (err) {
@@ -1470,42 +1489,67 @@
   }
 
   /* ---- Multi-layer Leaflet Map (with CARTO -> Esri fallback) ---- */
+  /* ---- Multi-layer Leaflet Map (OSM-first, with graceful fallback) ---- */
   let avMap = null;
   let avMarker = null;
   let avAreaLayer = null;
 
   function ensureAvMapInitialized() {
     if (avMap || typeof L === "undefined") return;
-    const osma = "© OpenStreetMap contributors";
+
+    const osmAttr  = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+    const cartoAttr = osmAttr + ' &copy; <a href="https://carto.com/attributions">CARTO</a>';
+    const esriAttr  = 'Tiles &copy; <a href="https://www.esri.com/">Esri</a>';
+
+    // OSM is intentionally first so it becomes the default & the first item in the layer control.
     const base = {
-      "Street (CARTO)": L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-        subdomains: "abcd",
+      "OpenStreetMap": L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
-        attribution: osma + " © CARTO",
+        attribution: osmAttr,
       }),
+      "Street (CARTO)": L.tileLayer(
+        "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+        { subdomains: "abcd", maxZoom: 19, attribution: cartoAttr }
+      ),
       "Street (Esri)": L.tileLayer(
         "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
-        { maxZoom: 19, attribution: "Tiles © Esri" }
+        { maxZoom: 19, attribution: esriAttr }
       ),
-      Satellite: L.tileLayer(
+      "Satellite": L.tileLayer(
         "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        { maxZoom: 19, attribution: "Tiles © Esri" }
+        { maxZoom: 19, attribution: esriAttr }
       ),
-      OpenStreetMap: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: osma,
-      }),
     };
-    avMap = L.map("avMap", { layers: [base["Street (CARTO)"]] }).setView([22.5, 79], 5);
-    L.control.layers(base).addTo(avMap);
-    let tileErr = 0;
-    base["Street (CARTO)"].on("tileerror", () => {
-      if (++tileErr === 4) {
-        avMap.removeLayer(base["Street (CARTO)"]);
-        base["Street (Esri)"].addTo(avMap);
-      }
-    });
+
+    // Default = OpenStreetMap
+    avMap = L.map("avMap", {
+      layers: [base["OpenStreetMap"]],
+      worldCopyJump: true,
+    }).setView([22.5, 79], 5);
+
+    L.control.layers(base, null, { position: "topright", collapsed: true }).addTo(avMap);
+
+    // --- Graceful fallback: OSM -> CARTO -> Esri (first layer that keeps failing, up to 4 tile errors) ---
+    const chain = ["OpenStreetMap", "Street (CARTO)", "Street (Esri)"];
+    let chainIdx = 0;
+    let errCount = 0;
+
+    const attachFallback = (name) => {
+      errCount = 0;
+      base[name].on("tileerror", () => {
+        if (++errCount < 4) return;
+        if (chainIdx >= chain.length - 1) return;        // exhausted
+        const nextName = chain[++chainIdx];
+        avMap.removeLayer(base[name]);
+        base[nextName].addTo(avMap);
+        console.warn(`[map] "${name}" tiles failed repeatedly → switched to "${nextName}"`);
+        attachFallback(nextName);
+      });
+    };
+    attachFallback("OpenStreetMap");
+
     avAreaLayer = L.layerGroup().addTo(avMap);
+
     avMap.on("click", (e) => {
       avPick(e.latlng.lat, e.latlng.lng).catch(() => {});
     });

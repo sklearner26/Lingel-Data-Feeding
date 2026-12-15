@@ -227,14 +227,14 @@ def _build_prioritized_matches(
                 "mobile_matched": True,
                 "matched_mobile": m.matched_mobile,
                 "address_matched": False,
-                "similarity_score": 0.0,
-                "classification": "no_match",
-                "matching_components": [],
+                "similarity_score": m.address_similarity_score,
+                "classification": m.address_classification,
+                "matching_components": list(m.address_differences),
                 "record": m.record,
             }
         )
 
-    tier_priority = {"strong": 3, "possible": 4, "weak": 5}
+    tier_priority = {"strong": 3, "possible": 4, "weak": 5, "related": 6}
     for m in address_only_matches:
         key = (m.sheet_name, m.row_number)
         if key in seen_keys:
@@ -340,8 +340,10 @@ def run_duplicate_detection(
     addr_by_key: dict[tuple[str, int], tuple[float, str]] = {}
     for m in all_matches:
         key = (m.sheet_name, m.row_number)
-        addr_by_key[key] = (m.similarity_score, m.classification)
-        if key in mobile_by_key:
+        # "related" rows have conflicts, so they must not count as an address match.
+        if m.classification != "related":
+            addr_by_key[key] = (m.similarity_score, m.classification)
+        if key in mobile_by_key and m.classification != "related":
             m.mobile_matched = True
             m.matched_mobile = mobile_by_key[key]
             m.duplicacy_priority = 1
@@ -352,14 +354,24 @@ def run_duplicate_detection(
         elif m.classification == "possible":
             m.duplicacy_priority = 4
             m.priority_label = "Possible Address Match"
-        else:
+        elif m.classification == "weak":
             m.duplicacy_priority = 5
             m.priority_label = "Weak Locality / City Match"
+        else:
+            m.duplicacy_priority = 6
+            m.priority_label = "Similar Address (has differences)"
 
     prioritize_mobile_matches(mobile_matches, addr_by_key)
+    related_by_key = {(m.sheet_name, m.row_number): m for m in all_matches if m.classification == "related"}
+    for mm in mobile_matches:
+        rel = related_by_key.get((mm.sheet_name, mm.row_number))
+        if rel is not None:
+            mm.address_classification = "related"
+            mm.address_similarity_score = rel.similarity_score
+            mm.address_differences = list(rel.matching_components)
 
     # Rank strictly by duplicacy priority first (Both on top), then address tier & similarity score
-    tier_order = {"strong": 0, "possible": 1, "weak": 2}
+    tier_order = {"strong": 0, "possible": 1, "weak": 2, "related": 3}
     all_matches.sort(
         key=lambda m: (
             m.duplicacy_priority,
@@ -369,11 +381,13 @@ def run_duplicate_detection(
         )
     )
 
-    high_priority_matches = [m for m in all_matches if m.mobile_matched]
+    high_priority_matches = [m for m in all_matches if m.mobile_matched and m.classification != "related"]
     strong_only_matches = [m for m in all_matches if m.classification == "strong" and not m.mobile_matched]
     possible_only_matches = [m for m in all_matches if m.classification == "possible" and not m.mobile_matched]
     weak_only_matches = [m for m in all_matches if m.classification == "weak" and not m.mobile_matched]
-    capped_weak = weak_only_matches[:15]
+    related_only_matches = [m for m in all_matches if m.classification == "related" and not m.mobile_matched]
+    # Every weak and related row is returned; paginate in the UI if the list is long.
+    capped_weak = weak_only_matches + related_only_matches
     prioritized_matches = _build_prioritized_matches(
         high_priority_matches,
         mobile_matches,

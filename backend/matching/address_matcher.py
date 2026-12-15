@@ -1,7 +1,6 @@
 """Priority 2: Address normalization, component extraction, and similarity matching."""
 
 from __future__ import annotations
-
 import logging
 import re
 from dataclasses import dataclass, field
@@ -18,6 +17,9 @@ from backend.matching.normalizer import normalize_address
 from backend.validators.address_validator import INDIAN_CITIES, INDIAN_STATES
 
 logger = logging.getLogger("smart_quotation.address_matcher")
+
+# Minimum similarity (before conflict penalties) for showing a conflicting record.
+ADDRESS_RELATED_THRESHOLD = 55.0
 
 GENERIC_ADDRESS_TOKENS: set[str] = {
     "house", "no", "flat", "plot", "tower", "floor", "block", "sector", "phase",
@@ -351,6 +353,20 @@ def _core_token_containment(norm_a: str, norm_b: str) -> float:
     return (hits / len(shorter)) * 100.0
 
 
+def _align_typos(norm_a: str, norm_b: str) -> str:
+    """Rewrite misspelled words in norm_a to the spelling used in norm_b."""
+    b = set(norm_b.split())
+    pool = [t for t in b - set(norm_a.split()) if len(t) >= 5 and t.isalpha()]
+    out = []
+    for t in norm_a.split():
+        if t not in b and len(t) >= 5 and t.isalpha():
+            best = max(pool, key=lambda x: fuzz.ratio(t, x), default=None)
+            if best and fuzz.ratio(t, best) >= 84.0:
+                t = best
+        out.append(t)
+    return " ".join(out)
+
+
 def compute_address_similarity(
     addr_a: str,
     addr_b: str,
@@ -392,6 +408,7 @@ def compute_address_similarity(
         return 0.0, {"city_only_guard": 0.0, "tier": "no_match", "category": "no_match"}, []
 
     cmp_a, cmp_b = _collapse_joined_tokens(norm_a, norm_b)
+    cmp_a = _align_typos(cmp_a, cmp_b)
     if cmp_a != norm_a or cmp_b != norm_b:
         ca = extract_address_components(cmp_a)
         cb = extract_address_components(cmp_b)
@@ -537,6 +554,7 @@ def compute_address_similarity(
 
     if exact_score == 100.0 and conflict_cap == 100.0:
         combined = 100.0
+        raw_similarity = 100.0
     else:
         fuzzy_blend = 0.20 * rf_ratio + 0.30 * rf_token_sort + 0.25 * rf_token_set + 0.25 * component_score
         if penalty == 0.0 and component_score >= 95.0 and rf_token_set >= 96.0 and rf_token_sort >= 88.0:
@@ -584,6 +602,7 @@ def compute_address_similarity(
             fuzzy_blend = max(fuzzy_blend, 0.45 * rf_token_sort + 0.35 * rf_token_set + 0.20 * component_score)
 
         combined = max(0.0, min(conflict_cap, fuzzy_blend - penalty))
+        raw_similarity = fuzzy_blend
 
     # 4-tier classification (Strong / Possible / Weak / No match)
     if combined >= strong_threshold and not has_major_conflict and not has_property_conflict:
@@ -608,6 +627,26 @@ def compute_address_similarity(
             category = "same_locality_different_property"
         else:
             category = "no_match"
+
+    # Too many conflicts to be a duplicate, but still similar enough to show the user.
+    conflicted = tier == "weak" and (has_major_conflict or has_property_conflict)
+    if (tier == "no_match" or conflicted) and raw_similarity >= ADDRESS_RELATED_THRESHOLD and (
+        loc_inter or (prop_a & prop_b) or (sec_a & sec_b) or (ca.blocks & cb.blocks)
+    ):
+        tier, category = "related", "similar_with_differences"
+        combined = min(raw_similarity, 100.0)
+
+    for label, left, right in (
+        ("Sector/Phase", sec_a, sec_b),
+        ("Property No", prop_a, prop_b),
+        ("Block", ca.blocks, cb.blocks),
+        ("City", ca.cities, cb.cities),
+        ("PIN", ca.pins, cb.pins),
+    ):
+        if left and right and not (left & right) and not (label == "City" and city_inter):
+            old = ", ".join(sorted(x.split(":")[-1] for x in right))
+            new = ", ".join(sorted(x.split(":")[-1] for x in left))
+            matching_components.append(f"DIFFERENT {label}: {new} vs {old}")
 
     scores: dict[str, float | str] = {
         "exact_normalized": round(exact_score, 1),
@@ -680,7 +719,9 @@ def find_address_matches(
             weak_threshold=weak_threshold,
         )
         tier = str(method_scores.get("tier") or "no_match")
-        if tier == "no_match" or score < min_threshold:
+        if tier == "no_match" or (tier != "related" and score < min_threshold):
+            continue
+        if tier == "related" and not include_weak:
             continue
 
         matches.append(

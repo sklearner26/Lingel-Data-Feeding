@@ -85,6 +85,7 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "address": "House 99, Sector 12, Noida",
         "mobile": "9876141557",
         "sales_person": "Bir Singh",
+        "offer_no": "70001/1",
         "date": "28-11-2026",
     }).json()
     assert dup_mob["ok"] is False
@@ -97,6 +98,7 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "address": "H.No 25, Blk B, Civil Lines, Allahabad",
         "mobile": "9111222333",
         "sales_person": "Sukhdev",
+        "offer_no": "70001/2",
         "date": "28-11-2026",
     }).json()
     assert dup_addr["ok"] is False
@@ -109,12 +111,28 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "address": "H.No 25, Blk B, Civil Lines, Allahabad",
         "mobile": "9111222333",
         "sales_person": "Bir Singh",
+        "offer_no": "70001/3",
         "date": "28-11-2026",
         "confirm_manual_review": False,
     }).json()
     assert dup_addr_diff_sp["ok"] is False
     assert dup_addr_diff_sp["status"] == "address_duplicate"
     assert dup_addr_diff_sp["duplicate_check"]["address_matches"][0]["record"]["Sales Person"] == "Sukhdev"
+
+    # 3b. Missing Offer No. MUST deny saving
+    missing_offer = client.post("/api/submit", json={
+        "salutation": "Ms.",
+        "customer": "Priya Nair",
+        "address": "Flat 402, Green Park Extension, New Delhi 110016",
+        "mobile": "9811223344",
+        "email": "priya@example.com",
+        "sales_person": "Bir Singh",
+        "offer_no": "",
+        "date": "28-11-2026",
+    }).json()
+    assert missing_offer["ok"] is False
+    assert missing_offer["status"] == "validation_error"
+    assert "offer_no" in missing_offer["field_errors"]
 
     # 4. Unique customer inserted cleanly
     ok_resp = client.post("/api/submit", json={
@@ -124,6 +142,7 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
         "mobile": "9811223344",
         "email": "priya@example.com",
         "sales_person": "Bir Singh",
+        "offer_no": "70002/1",
         "dealer": "Shubh Décor",
         "remarks": "First visit",
         "date": "28-11-2026",
@@ -131,6 +150,7 @@ def test_submission_flows_and_restart_persistence(tmp_path: Path):
     assert ok_resp["ok"] is True
     assert ok_resp["status"] == "inserted"
     assert ok_resp["inserted_row"] == 3
+    assert ok_resp["record"]["Offer No."] == "70002/1"
     assert ok_resp["total_records"] == 2
 
     # 5. Download updated Excel works
@@ -160,6 +180,7 @@ def test_simultaneous_duplicate_submission_blocked_by_lock(tmp_path: Path):
         "address": "Plot 77, Sector 45, Gurugram 122003",
         "mobile": "9899887766",
         "sales_person": "Rajat Jain",
+        "offer_no": "70003/1",
         "date": "28-11-2026",
     }
 

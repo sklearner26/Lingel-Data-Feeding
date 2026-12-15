@@ -134,6 +134,7 @@ def test_submit_saves_original_standardized_lat_lon_and_details(tmp_path: Path):
             "address": "Sector 17, Old Faridabad, Faridabad, Haryana, 121001",
             "mobile": "9876501234",
             "sales_person": "Bir Singh",
+            "offer_no": "70005/1",
             "date": "07-12-2026",
             "address_verification": {
                 "original_address": "Sec 17, Faridabad",

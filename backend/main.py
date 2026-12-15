@@ -45,6 +45,7 @@ class QuotationPayload(BaseModel):
     mobile: str = ""
     email: str | None = ""
     sales_person: str = ""
+    offer_no: str | None = ""
     dealer: str | None = ""
     remarks: str | None = ""
     date: str = ""

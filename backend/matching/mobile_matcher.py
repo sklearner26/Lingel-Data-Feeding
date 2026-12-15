@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable
 
 from backend.matching.normalizer import normalize_mobile_candidates, normalize_single_mobile
@@ -19,6 +19,7 @@ class MobileMatch:
     address_classification: str = "no_match"
     duplicacy_priority: int = 2
     priority_label: str = "Mobile Exact Match"
+    address_differences: list[str] = field(default_factory=list)
 
 
 def find_mobile_matches(
@@ -109,4 +110,3 @@ def prioritize_mobile_matches(
         )
     )
     return mobile_matches
-

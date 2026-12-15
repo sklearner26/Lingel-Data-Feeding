@@ -557,19 +557,37 @@ def test_submission_reuses_gsheet_cache_and_refreshes_index_after_insert(tmp_pat
                 fetch_calls["force_true"] += 1
             return snap
 
+        def append_record(self, record: dict, target_sheet: str | None = None) -> tuple[str, int]:
+            # Duplicate pre-check inside submit_record must NOT have forced a refresh
+            assert fetch_calls["force_true"] == 0
+            new_rec = _rec(
+                3,
+                record["Customer"],
+                record["Address"],
+                record["Sales Person"],
+                mobile=record["Mob. No."],
+            )
+            snap.records.append(new_rec)
+            snap.total_records = len(snap.records)
+            snap.fetched_at += 1.0
+            return "Start From-67378- Offer No.", 3
+
     manager = WorkbookManager(excel_path=excel_path, data_dir=data_dir)
     service = SubmissionService(manager=manager, sheets_reader=_CountingSheetsReader(sheet_url="https://docs.google.com/spreadsheets/d/abc123/edit"))
 
-    # Submitting a new customer must NOT trigger force_refresh=True on Google Sheets
+    # Submitting a new customer must NOT trigger force_refresh=True before append,
+    # and after saving to connected Google Sheet the index refreshes for immediate duplicate checks
     res = service.submit_record({
         "salutation": "Mr.",
         "customer": "Fresh Buyer",
         "address": "House No 10, Block A, Sector 14, Gurugram",
         "mobile": "9811998877",
         "sales_person": "Bir Singh",
+        "offer_no": "70009/1",
         "date": "07-12-2026",
     })
     assert res["ok"] is True
+    assert res["storage"] == "google_sheet"
     assert fetch_calls["force_true"] == 0
 
     # Immediately checking the newly inserted address must catch it via refreshed index

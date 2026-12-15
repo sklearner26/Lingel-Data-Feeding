@@ -21,9 +21,10 @@ from backend.config import (
     SAVED_GOOGLE_CREDENTIALS_PATH,
     SAVED_GOOGLE_SHEET_CONFIG_PATH,
 )
-from backend.excel.excel_reader import build_indexed_record, detect_header_from_rows
+from backend.excel.excel_reader import _parse_date_sort_key, build_indexed_record, detect_header_from_rows
 
 READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SHEET_ID_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 
 CANONICAL_CACHE_COL_MAP: dict[str, int] = {
@@ -270,17 +271,32 @@ class GoogleSheetsReader:
     def _build_credentials(self) -> Credentials:
         info_dict, raw_json, saved_path, _ = self._resolve_runtime_credentials()
         if info_dict is not None:
-            return Credentials.from_service_account_info(info_dict, scopes=READONLY_SCOPES)
+            return Credentials.from_service_account_info(info_dict, scopes=SHEETS_SCOPES)
         if raw_json:
             info = _parse_service_account_json(raw_json)
-            return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
+            return Credentials.from_service_account_info(info, scopes=SHEETS_SCOPES)
         if saved_path is not None and saved_path.exists():
             info = _parse_service_account_json(saved_path.read_text(encoding="utf-8"))
-            return Credentials.from_service_account_info(info, scopes=READONLY_SCOPES)
+            return Credentials.from_service_account_info(info, scopes=SHEETS_SCOPES)
         raise FileNotFoundError(
             "Google service account credentials not found in environment variables "
             "(set client_email + private_key or GOOGLE_CLIENT_EMAIL + GOOGLE_PRIVATE_KEY)."
         )
+
+    def _service_account_email(self) -> str:
+        info_dict, raw_json, saved_path, _ = self._resolve_runtime_credentials()
+        try:
+            if info_dict is not None:
+                return str(info_dict.get("client_email") or "").strip()
+            if raw_json:
+                return str(_parse_service_account_json(raw_json).get("client_email") or "").strip()
+            if saved_path is not None and saved_path.exists():
+                return str(
+                    _parse_service_account_json(saved_path.read_text(encoding="utf-8")).get("client_email") or ""
+                ).strip()
+        except Exception:
+            pass
+        return ""
 
     def save_credentials_and_url(self, *, sheet_url: str | None = None, credentials_raw: str | None = None) -> None:
         """Persist Google Sheet URL and/or service account JSON privately into DATA_DIR."""
@@ -457,3 +473,114 @@ class GoogleSheetsReader:
                 spreadsheet_id=self.spreadsheet_id,
                 error=err_msg,
             )
+
+    def append_record(
+        self,
+        record: dict[str, Any],
+        target_sheet: str | None = None,
+    ) -> tuple[str, int]:
+        """Append a new quotation row to the active Google Sheet worksheet and refresh cache."""
+        if not self.is_configured():
+            raise RuntimeError("Google Sheet credentials or URL are not configured.")
+
+        creds = self._build_credentials()
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_key(self.spreadsheet_id)
+
+        candidates: list[tuple[int, str, Any, int, dict[str, int], list[list[str]]]] = []
+        for ws in sh.worksheets():
+            if target_sheet and ws.title.strip().lower() != target_sheet.strip().lower():
+                continue
+            values = ws.get_all_values()
+            if not values:
+                continue
+            detected = detect_header_from_rows(values[:10])
+            if not detected:
+                continue
+            header_row, col_map, _ = detected
+            max_col = max(col_map.values())
+            non_empty_rows = 0
+            latest_date = ""
+            date_col = col_map.get("Date")
+            for row in values[header_row:]:
+                sliced = row[:max_col]
+                if any(str(cell).strip() for cell in sliced):
+                    non_empty_rows += 1
+                    if date_col and date_col - 1 < len(sliced):
+                        d_sort = _parse_date_sort_key(str(sliced[date_col - 1]).strip())
+                        if d_sort and d_sort >= latest_date:
+                            latest_date = d_sort
+            candidates.append((non_empty_rows, latest_date, ws, header_row, col_map, values))
+
+        if not candidates:
+            raise ValueError("No active quotation worksheet found in connected Google Sheet.")
+
+        # Select active worksheet with most quotation records (e.g. 'Start From-67378- Offer No.')
+        _, _, active_ws, header_row, col_map, values = max(
+            candidates,
+            key=lambda item: (item[0], item[1]),
+        )
+        max_col = max(col_map.values())
+
+        last_non_empty = header_row
+        for r_idx in range(len(values), header_row, -1):
+            row = values[r_idx - 1][:max_col]
+            if any(str(cell).strip() for cell in row):
+                last_non_empty = r_idx
+                break
+        insert_row = last_non_empty + 1
+
+        mob_str = str(record.get("Mob. No.") or "").strip()
+        mob_val: int | str = int(mob_str) if mob_str.isdigit() else mob_str
+        row_values: list[Any] = [""] * max_col
+        field_values: dict[str, Any] = {
+            "Salutation": str(record.get("Salutation") or "").strip(),
+            "Customer": str(record["Customer"]).strip(),
+            "Address": str(record["Address"]).strip(),
+            "Mob. No.": mob_val,
+            "E-mail": str(record.get("E-mail") or "").strip(),
+            "Sales Person": str(record["Sales Person"]).strip(),
+            "Offer No.": str(record["Offer No."]).strip(),
+            "Dealer": str(record.get("Dealer") or "").strip(),
+            "Remarks": str(record.get("Remarks") or "").strip(),
+            "Date": str(record["Date"]).strip(),
+        }
+        for logical_col, col_idx in col_map.items():
+            if 1 <= col_idx <= max_col:
+                row_values[col_idx - 1] = field_values.get(logical_col, "")
+
+        start_a1 = gspread.utils.rowcol_to_a1(header_row, 1)
+        end_a1 = gspread.utils.rowcol_to_a1(header_row, max_col)
+        try:
+            if insert_row <= len(values):
+                row_start = gspread.utils.rowcol_to_a1(insert_row, 1)
+                row_end = gspread.utils.rowcol_to_a1(insert_row, max_col)
+                active_ws.update(
+                    range_name=f"{row_start}:{row_end}",
+                    values=[row_values],
+                    value_input_option="RAW",
+                )
+            else:
+                resp = active_ws.append_row(
+                    row_values,
+                    value_input_option="RAW",
+                    insert_data_option="INSERT_ROWS",
+                    table_range=f"{start_a1}:{end_a1}",
+                )
+                updated_range = str((resp or {}).get("updates", {}).get("updatedRange") or "")
+                m_row = re.search(r"![A-Z]+(\d+)(?::|$)", updated_range)
+                if m_row:
+                    insert_row = int(m_row.group(1))
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if "403" in err_low or "permission" in err_low or "insufficient" in err_low:
+                sa_email = self._service_account_email()
+                hint = f" ({sa_email})" if sa_email else ""
+                raise PermissionError(
+                    f"Permission denied writing to Google Sheet. Grant 'Editor' access to service account{hint}."
+                ) from exc
+            raise
+
+        self.invalidate_cache()
+        self.fetch_snapshot(force_refresh=True)
+        return active_ws.title, insert_row

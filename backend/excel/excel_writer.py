@@ -122,7 +122,7 @@ def append_record_safely(
             "Mob. No.": mobile_int,
             "E-mail": (str(record["E-mail"]).strip() or None) if record.get("E-mail") else None,
             "Sales Person": str(record["Sales Person"]).strip(),
-            "Offer No.": None,  # Always blank for new submissions
+            "Offer No.": (str(record["Offer No."]).strip() or None) if record.get("Offer No.") else None,
             "Dealer": (str(record["Dealer"]).strip() or None) if record.get("Dealer") else None,
             "Remarks": (str(record["Remarks"]).strip() or None) if record.get("Remarks") else None,
             "Date": parsed_date,
