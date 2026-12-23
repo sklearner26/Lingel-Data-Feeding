@@ -25,14 +25,9 @@ GENERIC_ADDRESS_TOKENS: set[str] = {
     "house", "no", "flat", "plot", "tower", "floor", "block", "sector", "phase",
     "pocket", "road", "street", "lane", "avenue", "apartment", "apartments", "society",
     "cooperative", "opposite", "near", "behind", "beside", "building", "extension",
-<<<<<<< HEAD
     "enclave", "nagar", "vihar", "colony", "industrial", "institutional", "district",
     "post", "office", "police", "station", "india", "ncr", "new", "old", "unit", "area",
-    "estate", "park", "zone", "marg", "enclave", "layout", "market", "complex",
-=======
-    "enclave", "nagar", "vihar", "colony", "industrial", "institutional", "area", "district",
-    "post", "office", "police", "station", "india", "ncr", "new", "old", "unit",
->>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
+    "estate", "park", "zone", "marg", "layout", "market", "complex",
     "gf", "ff", "sf", "tf", "ugf", "lgf", "ground", "first", "second", "third",
     "fourth", "fifth", "basement", "top", "city",
 }
@@ -705,17 +700,12 @@ def compute_address_similarity(
             and incomplete_property
             and not (ca.locality_tokens and cb.locality_tokens and not loc_inter and not loc_cross)
         ):
-<<<<<<< HEAD
-            # Missing property identifier on one side while sector, city AND locality align -> possible locality match
-            locality_base = 55.0 + 0.25 * (city_score if (ca.cities and cb.cities) else 70.0) + 0.15 * rf_token_set
-=======
             # Missing property identifier on one side while sector & city (or locality) match cleanly -> possible locality match
             locality_base = (
                 55.0
                 + 0.25 * (city_score if (ca.cities and cb.cities) else loc_score)
                 + 0.15 * rf_token_set
             )
->>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
             fuzzy_blend = max(fuzzy_blend, min(91.0, locality_base))
         elif (
             penalty == 0.0
@@ -791,12 +781,12 @@ def compute_address_similarity(
         else:
             category = "no_match"
 
-<<<<<<< HEAD
     # Too many conflicts to be a duplicate, but still similar enough to show as "related" if it fell below weak threshold.
-    # Never show rows with conflicting cities, or rows whose penalized score collapsed below 30%.
+    # Never show rows with conflicting cities/localities, or rows whose penalized score collapsed below 30%.
     if (
         tier == "no_match"
         and combined >= 30.0
+        and not has_conflicting_locality
         and raw_similarity >= ADDRESS_RELATED_THRESHOLD
         and not (ca.cities and cb.cities and not city_inter)
         and (loc_inter or bool(prop_shared_keys) or (sec_a & sec_b) or (ca.blocks & cb.blocks))
@@ -804,26 +794,6 @@ def compute_address_similarity(
         tier = "related"
         if category == "no_match":
             category = "similar_with_differences"
-=======
-    # Too many conflicts to be a duplicate, but still similar enough to show the user.
-    conflicted = tier == "weak" and (has_major_conflict or has_property_conflict)
-    if (
-        (tier == "no_match" or conflicted)
-        and not has_conflicting_locality
-        and raw_similarity >= ADDRESS_RELATED_THRESHOLD
-        and (loc_inter or (prop_a & prop_b) or (sec_a & sec_b) or (ca.blocks & cb.blocks))
-        and not (ca.cities and cb.cities and not city_inter)
-    ):
-        penalized_score = max(0.0, min(conflict_cap, raw_similarity - penalty))
-        if penalized_score >= 20.0:
-            tier = "related"
-            category = (
-                "same_locality_different_property"
-                if (has_property_conflict and not has_major_conflict)
-                else "similar_with_differences"
-            )
-            combined = penalized_score
->>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
 
     for label, left, right in (
         ("Sector/Phase", sec_a, sec_b),
