@@ -383,7 +383,10 @@ def _has_shorthand_phase_conflict(
         return False
     other_tokens = (norm_b if ca.phases else norm_a).split()
     for i in range(len(other_tokens) - 1):
-        if other_tokens[i] in loc_inter and re.fullmatch(r"[1-9]\d?", other_tokens[i + 1]):
+        j = i
+        while j > 0 and other_tokens[j] in {"industrial", "area"}:
+            j -= 1
+        if other_tokens[j] in loc_inter and re.fullmatch(r"[1-9]\d?", other_tokens[i + 1]):
             if other_tokens[i + 1] not in phase_nums:
                 return True
     return False
@@ -456,6 +459,8 @@ def compute_address_similarity(
     loc_union = ca.locality_tokens | cb.locality_tokens
     has_conflicting_locality = bool(
         ca.locality_tokens and cb.locality_tokens and not loc_inter and not loc_cross
+        and not (ca.sectors & cb.sectors)
+        and not (ca.pins & cb.pins)
     )
     if loc_inter:
         matching_components.append(f"Locality: {', '.join(sorted(loc_inter))}")
@@ -539,6 +544,11 @@ def compute_address_similarity(
             conflict_cap = min(conflict_cap, 88.0)
         weighted_sum += 0.20 * sector_score
         total_weight += 0.20
+
+    if _has_shorthand_phase_conflict(cmp_a, cmp_b, ca, cb, loc_inter):
+        penalty += 30.0
+        conflict_cap = min(conflict_cap, 75.0)
+        has_major_conflict = True
 
     # 5. Property identifiers (house / plot / flat)
     prop_a = ca.property_numbers
@@ -639,7 +649,6 @@ def compute_address_similarity(
             and rf_token_set >= 95.0
             and (not ca.blocks or not cb.blocks or bool(ca.blocks & cb.blocks))
             and (not sec_a or not sec_b or bool(sec_a & sec_b))
-            and not _has_shorthand_phase_conflict(cmp_a, cmp_b, ca, cb, loc_inter)
         ):
             # Exact property + locality + city match where phase/sector word is omitted on one side (e.g. 'Okhla-1' vs 'Okhla Industrial Area Phase-1')
             fuzzy_blend = max(fuzzy_blend, 0.45 * rf_token_set + 0.35 * containment + 0.20 * component_score)
@@ -682,8 +691,9 @@ def compute_address_similarity(
             category = "no_match"
 
     # Too many conflicts to be a duplicate, but still similar enough to show the user.
+    conflicted = tier == "weak" and (has_major_conflict or has_property_conflict)
     if (
-        tier == "no_match"
+        (tier == "no_match" or conflicted)
         and not has_conflicting_locality
         and raw_similarity >= ADDRESS_RELATED_THRESHOLD
         and (loc_inter or (prop_a & prop_b) or (sec_a & sec_b) or (ca.blocks & cb.blocks))
