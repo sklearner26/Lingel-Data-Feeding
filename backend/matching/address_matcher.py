@@ -25,9 +25,14 @@ GENERIC_ADDRESS_TOKENS: set[str] = {
     "house", "no", "flat", "plot", "tower", "floor", "block", "sector", "phase",
     "pocket", "road", "street", "lane", "avenue", "apartment", "apartments", "society",
     "cooperative", "opposite", "near", "behind", "beside", "building", "extension",
+<<<<<<< HEAD
     "enclave", "nagar", "vihar", "colony", "industrial", "institutional", "district",
     "post", "office", "police", "station", "india", "ncr", "new", "old", "unit", "area",
     "estate", "park", "zone", "marg", "enclave", "layout", "market", "complex",
+=======
+    "enclave", "nagar", "vihar", "colony", "industrial", "institutional", "area", "district",
+    "post", "office", "police", "station", "india", "ncr", "new", "old", "unit",
+>>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
     "gf", "ff", "sf", "tf", "ugf", "lgf", "ground", "first", "second", "third",
     "fourth", "fifth", "basement", "top", "city",
 }
@@ -391,6 +396,31 @@ def _align_typos(norm_a: str, norm_b: str) -> str:
     return " ".join(out)
 
 
+def _has_shorthand_phase_conflict(
+    norm_a: str,
+    norm_b: str,
+    ca: AddressComponents,
+    cb: AddressComponents,
+    loc_inter: set[str],
+) -> bool:
+    """Detect conflicts like 'Okhla Phase-1' vs 'Okhla-2' where one side omits the word 'phase'."""
+    if not loc_inter or bool(ca.phases) == bool(cb.phases):
+        return False
+    phases = ca.phases or cb.phases
+    phase_nums = {p.split(":", 1)[1] for p in phases if ":" in p}
+    if not phase_nums:
+        return False
+    other_tokens = (norm_b if ca.phases else norm_a).split()
+    for i in range(len(other_tokens) - 1):
+        j = i
+        while j > 0 and other_tokens[j] in {"industrial", "area"}:
+            j -= 1
+        if other_tokens[j] in loc_inter and re.fullmatch(r"[1-9]\d?", other_tokens[i + 1]):
+            if other_tokens[i + 1] not in phase_nums:
+                return True
+    return False
+
+
 def compute_address_similarity(
     addr_a: str,
     addr_b: str,
@@ -456,6 +486,11 @@ def compute_address_similarity(
         ca.cities, cb.locality_tokens
     )
     loc_union = ca.locality_tokens | cb.locality_tokens
+    has_conflicting_locality = bool(
+        ca.locality_tokens and cb.locality_tokens and not loc_inter and not loc_cross
+        and not (ca.sectors & cb.sectors)
+        and not (ca.pins & cb.pins)
+    )
     if loc_inter:
         matching_components.append(f"Locality: {', '.join(sorted(loc_inter))}")
     if loc_union:
@@ -471,6 +506,11 @@ def compute_address_similarity(
         loc_score = 0.6 * jaccard_loc + 0.4 * min_loc
     else:
         loc_score = 0.0
+
+    if has_conflicting_locality:
+        penalty += 25.0
+        conflict_cap = min(conflict_cap, 65.0)
+        has_major_conflict = True
 
     # 2. City overlap (strictly separate from states — matching state alone NEVER increases city score)
     city_a_pool = ca.cities | (loc_cross & ca.locality_tokens)
@@ -551,6 +591,11 @@ def compute_address_similarity(
                 conflict_cap = min(conflict_cap, 88.0)
         weighted_sum += 0.20 * sector_score
         total_weight += 0.20
+
+    if _has_shorthand_phase_conflict(cmp_a, cmp_b, ca, cb, loc_inter):
+        penalty += 30.0
+        conflict_cap = min(conflict_cap, 75.0)
+        has_major_conflict = True
 
     # 5. Property identifiers (house / plot / flat)
     prop_a = ca.property_numbers
@@ -652,13 +697,40 @@ def compute_address_similarity(
             and sec_a
             and sec_b
             and (sec_a & sec_b)
-            and (not (ca.cities and cb.cities) or city_score >= 90.0)
+            and not has_conflicting_locality
+            and (
+                (ca.cities and cb.cities and city_score >= 90.0)
+                or (not ca.cities and not cb.cities and bool(loc_inter))
+            )
             and incomplete_property
             and not (ca.locality_tokens and cb.locality_tokens and not loc_inter and not loc_cross)
         ):
+<<<<<<< HEAD
             # Missing property identifier on one side while sector, city AND locality align -> possible locality match
             locality_base = 55.0 + 0.25 * (city_score if (ca.cities and cb.cities) else 70.0) + 0.15 * rf_token_set
+=======
+            # Missing property identifier on one side while sector & city (or locality) match cleanly -> possible locality match
+            locality_base = (
+                55.0
+                + 0.25 * (city_score if (ca.cities and cb.cities) else loc_score)
+                + 0.15 * rf_token_set
+            )
+>>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
             fuzzy_blend = max(fuzzy_blend, min(91.0, locality_base))
+        elif (
+            penalty == 0.0
+            and prop_a
+            and prop_b
+            and bool(prop_a & prop_b)
+            and loc_score >= 90.0
+            and (not (ca.cities and cb.cities) or city_score >= 90.0)
+            and containment >= 95.0
+            and rf_token_set >= 95.0
+            and (not ca.blocks or not cb.blocks or bool(ca.blocks & cb.blocks))
+            and (not sec_a or not sec_b or bool(sec_a & sec_b))
+        ):
+            # Exact property + locality + city match where phase/sector word is omitted on one side (e.g. 'Okhla-1' vs 'Okhla Industrial Area Phase-1')
+            fuzzy_blend = max(fuzzy_blend, 0.45 * rf_token_set + 0.35 * containment + 0.20 * component_score)
         elif (
             penalty == 0.0
             and sector_city_only
@@ -719,6 +791,7 @@ def compute_address_similarity(
         else:
             category = "no_match"
 
+<<<<<<< HEAD
     # Too many conflicts to be a duplicate, but still similar enough to show as "related" if it fell below weak threshold.
     # Never show rows with conflicting cities, or rows whose penalized score collapsed below 30%.
     if (
@@ -731,6 +804,26 @@ def compute_address_similarity(
         tier = "related"
         if category == "no_match":
             category = "similar_with_differences"
+=======
+    # Too many conflicts to be a duplicate, but still similar enough to show the user.
+    conflicted = tier == "weak" and (has_major_conflict or has_property_conflict)
+    if (
+        (tier == "no_match" or conflicted)
+        and not has_conflicting_locality
+        and raw_similarity >= ADDRESS_RELATED_THRESHOLD
+        and (loc_inter or (prop_a & prop_b) or (sec_a & sec_b) or (ca.blocks & cb.blocks))
+        and not (ca.cities and cb.cities and not city_inter)
+    ):
+        penalized_score = max(0.0, min(conflict_cap, raw_similarity - penalty))
+        if penalized_score >= 20.0:
+            tier = "related"
+            category = (
+                "same_locality_different_property"
+                if (has_property_conflict and not has_major_conflict)
+                else "similar_with_differences"
+            )
+            combined = penalized_score
+>>>>>>> 98f2744f478f3d89bf4122678b82024e6d96f91e
 
     for label, left, right in (
         ("Sector/Phase", sec_a, sec_b),
