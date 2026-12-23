@@ -249,7 +249,7 @@ def _build_prioritized_matches(
                 "priority_label": m.priority_label,
                 "mobile_matched": False,
                 "matched_mobile": "",
-                "address_matched": True,
+                "address_matched": m.classification != "related",
                 "similarity_score": m.similarity_score,
                 "classification": m.classification,
                 "matching_components": list(m.matching_components),
@@ -340,10 +340,11 @@ def run_duplicate_detection(
     addr_by_key: dict[tuple[str, int], tuple[float, str]] = {}
     for m in all_matches:
         key = (m.sheet_name, m.row_number)
-        # "related" rows have conflicts, so they must not count as an address match.
-        if m.classification != "related":
+        # Only strong/possible count as an address match. "weak" is just the same area or
+        # city, and "related" rows have conflicts.
+        if m.classification in ("strong", "possible"):
             addr_by_key[key] = (m.similarity_score, m.classification)
-        if key in mobile_by_key and m.classification != "related":
+        if key in mobile_by_key and m.classification in ("strong", "possible"):
             m.mobile_matched = True
             m.matched_mobile = mobile_by_key[key]
             m.duplicacy_priority = 1
@@ -362,11 +363,11 @@ def run_duplicate_detection(
             m.priority_label = "Similar Address (has differences)"
 
     prioritize_mobile_matches(mobile_matches, addr_by_key)
-    related_by_key = {(m.sheet_name, m.row_number): m for m in all_matches if m.classification == "related"}
+    related_by_key = {(m.sheet_name, m.row_number): m for m in all_matches if m.classification in ("weak", "related")}
     for mm in mobile_matches:
         rel = related_by_key.get((mm.sheet_name, mm.row_number))
         if rel is not None:
-            mm.address_classification = "related"
+            mm.address_classification = rel.classification
             mm.address_similarity_score = rel.similarity_score
             mm.address_differences = list(rel.matching_components)
 
