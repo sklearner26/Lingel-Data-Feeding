@@ -752,6 +752,8 @@
       badgeHtml = `<span class="badge badge-danger">Duplicate Blocked</span>`;
     } else if (dup.status === "ownership_conflict") {
       badgeHtml = `<span class="badge badge-warn">Area Ownership Conflict</span>`;
+    } else if (dup.status === "mobile_only_match") {
+      badgeHtml = `<span class="badge badge-warn">Mobile-Only Match (Different Site)</span>`;
     } else if (dup.status === "possible_duplicate") {
       badgeHtml = `<span class="badge badge-warn">Possible Duplicate / Variation</span>`;
     }
@@ -795,58 +797,80 @@
       `);
     }
 
-    // 1. TOP MOST: Records matched in BOTH mobile number exact match AND address similarity
-    for (const h of dup.high_priority_matches || []) {
-      pushMatchRow(h, {
-        matchLabel: "Top Priority (Mobile + Address)",
-        similarity: Number(h.similarity_score),
-        isMobile: true,
-        comps: h.matching_components,
-        record: h.record,
-      });
-    }
+    // Use backend-sorted prioritized_matches (ranked by Geographic Depth -> Site Identity -> Similarity) when available.
+    if (Array.isArray(dup.prioritized_matches) && dup.prioritized_matches.length > 0) {
+      for (const p of dup.prioritized_matches) {
+        const siteCls = p.site_classification || "";
+        let label = p.priority_label || "Match";
+        if (!p.priority_label) {
+          if (p.match_source === "both") label = "Top Priority (Mobile + Site)";
+          else if (siteCls === "exact_site_match") label = "Exact Site Match";
+          else if (siteCls === "strong_site_match" || p.classification === "strong") label = "Strong Site Match";
+          else if (siteCls === "possible_site_match" || p.classification === "possible") label = "Possible Site Match";
+          else if (siteCls === "same_locality_different_property") label = "Same Locality, Different Property";
+          else if (siteCls === "mobile_only_match" || p.match_source === "mobile") label = "Mobile-Only Match";
+          else label = "Weak Locality / City Match";
+        }
+        pushMatchRow(p, {
+          matchLabel: label,
+          similarity: typeof p.similarity_score === "number" ? Number(p.similarity_score) : null,
+          isMobile: Boolean(p.mobile_matched),
+          comps: p.matching_components || [],
+          record: p.record || {},
+        });
+      }
+    } else {
+      // Legacy fallback ordering
+      for (const h of dup.high_priority_matches || []) {
+        pushMatchRow(h, {
+          matchLabel: "Top Priority (Mobile + Address)",
+          similarity: Number(h.similarity_score),
+          isMobile: true,
+          comps: h.matching_components,
+          record: h.record,
+        });
+      }
 
-    // 2. AT FIRST: All remaining records whose mobile number exact matched
-    for (const m of dup.mobile_matches || []) {
-      pushMatchRow(m, {
-        matchLabel: "Mobile Exact Match",
-        similarity: m.address_matched ? Number(m.address_similarity_score) : null,
-        isMobile: true,
-        record: m.record,
-      });
-    }
+      for (const m of dup.mobile_matches || []) {
+        pushMatchRow(m, {
+          matchLabel: "Mobile Exact Match",
+          similarity: m.address_matched ? Number(m.address_similarity_score) : null,
+          isMobile: true,
+          record: m.record,
+        });
+      }
 
-    // 3. AFTER THAT: All remaining records from address similarity (Strong -> Possible -> Weak)
-    for (const a of dup.address_matches || []) {
-      const tierLabel =
-        a.classification === "strong"
-          ? "Strong Address Match"
-          : a.classification === "possible"
-            ? "Possible Address Match"
-            : "Weak Address Match";
-      pushMatchRow(a, {
-        matchLabel: tierLabel,
-        similarity: Number(a.similarity_score),
-        comps: a.matching_components,
-        record: a.record,
-      });
-    }
+      for (const a of dup.address_matches || []) {
+        const tierLabel =
+          a.classification === "strong"
+            ? "Strong Address Match"
+            : a.classification === "possible"
+              ? "Possible Address Match"
+              : "Weak Address Match";
+        pushMatchRow(a, {
+          matchLabel: tierLabel,
+          similarity: Number(a.similarity_score),
+          comps: a.matching_components,
+          record: a.record,
+        });
+      }
 
-    for (const w of dup.weak_matches || []) {
-      pushMatchRow(w, {
-        matchLabel: "Weak Locality / City Match",
-        similarity: Number(w.similarity_score),
-        comps: w.matching_components,
-        record: w.record,
-      });
-    }
+      for (const w of dup.weak_matches || []) {
+        pushMatchRow(w, {
+          matchLabel: "Weak Locality / City Match",
+          similarity: Number(w.similarity_score),
+          comps: w.matching_components,
+          record: w.record,
+        });
+      }
 
-    for (const s of dup.suspicious_matches || []) {
-      pushMatchRow(s, {
-        matchLabel: `Flagged: ${s.reason || "Variation"}`,
-        similarity: typeof s.confidence === "number" ? Number(s.confidence) : null,
-        record: s.record,
-      });
+      for (const s of dup.suspicious_matches || []) {
+        pushMatchRow(s, {
+          matchLabel: `Flagged: ${s.reason || "Variation"}`,
+          similarity: typeof s.confidence === "number" ? Number(s.confidence) : null,
+          record: s.record,
+        });
+      }
     }
 
     if (rows.length === 0) {

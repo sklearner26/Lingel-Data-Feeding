@@ -20,6 +20,8 @@ from backend.catalog import (
 from backend.excel.excel_writer import append_record_safely
 from backend.excel.workbook_manager import WorkbookManager
 from backend.matching.duplicate_engine import DuplicateCheckResult, RecordIndex, run_duplicate_detection
+from backend.matching.index_manager import IndexManager
+from backend.matching.normalizer import normalize_mobile_candidates
 from backend.sheets.google_sheets_reader import (
     GoogleSheetSnapshot,
     GoogleSheetsReader,
@@ -278,11 +280,13 @@ class SubmissionService:
         self._indexed_cache_key: tuple[Any, ...] | None = None
         self._indexed_records: list[dict[str, Any]] = []
         self._record_index: RecordIndex | None = None
+        self.index_manager = IndexManager()
 
     def invalidate_record_index(self) -> None:
         self._indexed_cache_key = None
         self._indexed_records = []
         self._record_index = None
+        self.index_manager.invalidate()
 
     def _get_indexed_records(
         self,
@@ -362,6 +366,17 @@ class SubmissionService:
             excel_sig=excel_sig,
             gsheet_snap=gsheet_snap,
         )
+        gs_connected = bool(gsheet_snap and gsheet_snap.connected)
+        gs_sig = (
+            (gsheet_snap.total_records, gsheet_snap.fetched_at)
+            if gs_connected and gsheet_snap is not None
+            else None
+        )
+        site_retriever = self.index_manager.get_or_build(
+            all_records,
+            source_signature=(excel_sig, gs_sig),
+            source_synced_at=gsheet_snap.synced_at_iso if gs_connected and gsheet_snap is not None else None,
+        )
 
         field_errors, cleaned, addr_validation = _validate_fields(
             payload, sales_persons, dealers
@@ -375,7 +390,9 @@ class SubmissionService:
             sales_person=cleaned["Sales Person"] or str(payload.get("sales_person") or ""),
             records=all_records,
             record_index=record_index,
+            site_retriever=site_retriever,
         )
+        dup_result.diagnostics["index_status"] = self.index_manager.status()
 
         can_insert = (
             (gsheet_connected or excel_available)
@@ -464,7 +481,20 @@ class SubmissionService:
                         )
                     else:
                         target_sheet, inserted_row = self.sheets_reader.append_record(cleaned)
-                    self.invalidate_record_index()
+                    self._record_index = None
+                    self._indexed_cache_key = None
+                    self.index_manager.add_record_incrementally(
+                        {
+                            "_sheet_name": f"Google Sheet · {target_sheet}",
+                            "_raw_sheet_title": target_sheet,
+                            "_source": "Google Sheet",
+                            "_row_number": inserted_row,
+                            "_display": dict(cleaned),
+                            "_mobile_candidates": normalize_mobile_candidates(cleaned.get("Mob. No.")),
+                            "Address": cleaned.get("Address", ""),
+                            "Mob. No.": cleaned.get("Mob. No.", ""),
+                        }
+                    )
                     refreshed_snap = self.sheets_reader.fetch_snapshot(force_refresh=False)
                     verified_location = self._save_verified_location(
                         payload=payload,
@@ -525,7 +555,20 @@ class SubmissionService:
                         target_sheet=wb_data.primary_sheet,
                         record=cleaned,
                     )
-                self.invalidate_record_index()
+                self._record_index = None
+                self._indexed_cache_key = None
+                self.index_manager.add_record_incrementally(
+                    {
+                        "_sheet_name": wb_data.primary_sheet,
+                        "_raw_sheet_title": wb_data.primary_sheet,
+                        "_source": "Excel",
+                        "_row_number": inserted_row,
+                        "_display": dict(cleaned),
+                        "_mobile_candidates": normalize_mobile_candidates(cleaned.get("Mob. No.")),
+                        "Address": cleaned.get("Address", ""),
+                        "Mob. No.": cleaned.get("Mob. No.", ""),
+                    }
+                )
                 updated_wb = self.manager.get_workbook_data(use_cache=False)
                 verified_location = self._save_verified_location(
                     payload=payload,

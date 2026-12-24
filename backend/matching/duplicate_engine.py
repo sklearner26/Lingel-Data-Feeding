@@ -15,6 +15,7 @@ from backend.config import (
     ADDRESS_POSSIBLE_THRESHOLD,
     ADDRESS_STRONG_THRESHOLD,
     ADDRESS_WEAK_THRESHOLD,
+    USE_NEW_ADDRESS_ENGINE,
 )
 from backend.matching.address_matcher import (
     CITY_AND_STATE_TOKENS,
@@ -25,8 +26,11 @@ from backend.matching.address_matcher import (
     extract_address_components,
     find_address_matches,
 )
+from backend.matching.candidate_retriever import MultiBucketCandidateRetriever
+from backend.matching.engine_config import DEFAULT_ENGINE_CONFIG, EngineConfig
 from backend.matching.mobile_matcher import MobileMatch, find_mobile_matches, prioritize_mobile_matches
 from backend.matching.normalizer import normalize_address, normalize_mobile_candidates, normalize_single_mobile
+from backend.matching.site_duplicate_engine import run_site_duplicate_detection
 
 logger = logging.getLogger("smart_quotation.duplicate")
 
@@ -272,14 +276,39 @@ def run_duplicate_detection(
     possible_threshold: float = ADDRESS_POSSIBLE_THRESHOLD,
     weak_threshold: float = ADDRESS_WEAK_THRESHOLD,
     record_index: RecordIndex | None = None,
+    use_new_engine: bool | None = None,
+    site_retriever: MultiBucketCandidateRetriever | None = None,
 ) -> DuplicateCheckResult:
-    """Run BOTH mobile number matching and address similarity matching.
-
-    Records matching BOTH normalized mobile number AND address receive the highest
-    duplicacy priority (priority=1, ranked at the very top). Non-address/non-mobile
-    fields (Customer, E-mail, Sales Person, etc.) are returned strictly as details.
-    """
+    """Run duplicate detection (routes to upgraded site-identity engine when USE_NEW_ADDRESS_ENGINE is enabled)."""
     del customer, email, sales_person
+    active_new = USE_NEW_ADDRESS_ENGINE if use_new_engine is None else use_new_engine
+    if active_new:
+        cfg = EngineConfig(
+            use_new_engine=True,
+            strong_threshold=strong_threshold,
+            possible_threshold=possible_threshold,
+            weak_threshold=weak_threshold,
+        )
+        res = run_site_duplicate_detection(
+            address=address,
+            mobile=mobile,
+            records=records,
+            retriever=site_retriever,
+            config=cfg,
+        )
+        return DuplicateCheckResult(
+            status=res["status"],
+            blocked=res["blocked"],
+            requires_manual_review=res["requires_manual_review"],
+            summary=res["summary"],
+            high_priority_matches=res["high_priority_matches"],
+            mobile_matches=res["mobile_matches"],
+            address_matches=res["address_matches"],
+            weak_matches=res["weak_matches"],
+            prioritized_matches=res["prioritized_matches"],
+            diagnostics=res["diagnostics"],
+        )
+
     t0 = time.monotonic()
     records_list = records if isinstance(records, list) else list(records)
 

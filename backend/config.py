@@ -36,6 +36,9 @@ ALLOWED_EXTENSIONS: tuple[str, ...] = (".xlsx",)
 ADDRESS_STRONG_THRESHOLD: float = float(os.getenv("ADDRESS_STRONG_THRESHOLD", "95.0"))
 ADDRESS_POSSIBLE_THRESHOLD: float = float(os.getenv("ADDRESS_POSSIBLE_THRESHOLD", "85.0"))
 ADDRESS_WEAK_THRESHOLD: float = float(os.getenv("ADDRESS_WEAK_THRESHOLD", "50.0"))
+USE_NEW_ADDRESS_ENGINE: bool = os.getenv("USE_NEW_ADDRESS_ENGINE", "true").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 # Optional online Photon (OpenStreetMap) geocoding
 PHOTON_SEARCH_URL: str = os.getenv("PHOTON_SEARCH_URL", "https://photon.komoot.io/api")
